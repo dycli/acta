@@ -1,10 +1,14 @@
-//! Incremental ingest: each log file is read from the byte offset reached
-//! last time, and only complete lines are taken. Every message files to the
-//! memory its session is routed to (main until the session calls memory_use).
-//! Offsets and memory assignments live in state.db, committed after the
-//! memories, so a crash re-reads a few lines and the uid check drops the
-//! repeats. Assignments are append-only events (one row per memory_use call,
-//! keyed by the call's global uid); a session's memory is its latest event.
+//! Incremental ingest. A log file is read from the byte offset reached last
+//! time, and only complete lines are taken; a file that shrank or whose first
+//! bytes changed was rewritten, and is read again from the start (the uid
+//! check drops what is already stored). A harness that keeps its sessions in
+//! SQLite is read past a cursor it chooses (OpenCode: the last update time).
+//!
+//! Every message files to the memory its session is routed to: main until the
+//! session calls memory_use. Offsets, cursors and memory assignments live in
+//! state.db, committed after the memories, so a crash re-reads a few lines and
+//! the uid check drops the repeats. Assignments and moves are append-only
+//! events; a session's memory is its latest assignment.
 
 use crate::store::{self, Message, Writer};
 use rusqlite::{Connection, params};
@@ -17,23 +21,63 @@ pub struct Record {
     /// Set when this record is the session's call to memory_use: the memory
     /// this message and everything after it in the session files to.
     pub route: Option<String>,
+    /// Set when this record is the session's call to memory_move.
+    pub moving: Option<Move>,
 }
 
-/// A harness's log format. Each harness (Claude Code now; Codex, omp,
-/// OpenCode later) lists its log files and turns one line of a file into records.
+impl Record {
+    pub fn new(message: Message) -> Record {
+        Record { message, route: None, moving: None }
+    }
+}
+
+/// memory_move(from_id, to_id, memory): the messages of from_id's session
+/// from from_id to to_id, in the memory the session reads, refiled to `to`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Move {
+    pub from_id: i64,
+    pub to_id: i64,
+    pub to: String,
+}
+
+/// A harness that writes one JSON record per line.
 pub trait Format {
     fn files(&self) -> Vec<PathBuf>;
-    fn parse(&self, path: &Path, line: &[u8], out: &mut Vec<Record>);
+    /// Before a file's new lines are read: its session id from the first line
+    /// ("" when every line names its own), or None to leave the whole file
+    /// out (a session recorded by another reader, or a subagent's).
+    fn begin(&self, _path: &Path, _first: &[u8]) -> Option<String> {
+        Some(String::new())
+    }
+    fn parse(&self, path: &Path, session: &str, line: &[u8], out: &mut Vec<Record>);
+}
+
+/// A harness that keeps its sessions in SQLite.
+pub trait Table {
+    fn databases(&self) -> Vec<PathBuf>;
+    /// The records added or completed past the cursor, and the new cursor.
+    fn read(&self, db: &Path, cursor: i64, out: &mut Vec<Record>) -> rusqlite::Result<i64>;
+}
+
+pub enum Source {
+    Lines(Box<dyn Format>),
+    Table(Box<dyn Table>),
 }
 
 pub const DEFAULT_MEMORY: &str = "main";
 
+/// The first bytes of a file kept to notice a rewrite.
+const HEAD: usize = 512;
+
 pub struct Ingest {
     state: Connection,
-    offsets: HashMap<PathBuf, u64>,
+    files: HashMap<PathBuf, (u64, Vec<u8>)>,
     routes: HashMap<String, String>,
     writers: HashMap<String, Writer>,
     host: String,
+    /// Assignment events not yet committed to state.db.
+    routed: Vec<[String; 6]>,
+    moves: Vec<(String, String, String, Move, String)>,
 }
 
 #[derive(Default, Debug)]
@@ -43,98 +87,355 @@ pub struct Pass {
     pub messages: u64,
 }
 
+pub const STATE_SCHEMA: &str = "
+pragma journal_mode=wal;
+create table if not exists files(path text primary key, pos integer not null, head blob not null default x'');
+create table if not exists assignments(uid text primary key, host text not null, harness text not null, session text not null, memory text not null, date text not null);
+create table if not exists moves(uid text primary key, session text not null, source text not null, from_id integer not null, to_id integer not null, target text not null, date text not null, done integer not null default 0);
+";
+
 impl Ingest {
     pub fn open() -> rusqlite::Result<Ingest> {
         std::fs::create_dir_all(store::home()).ok();
         let state = Connection::open(store::home().join("state.db"))?;
-        state.execute_batch(
-            "pragma journal_mode=wal;
-             create table if not exists files(path text primary key, pos integer not null);
-             create table if not exists assignments(uid text primary key, host text not null, harness text not null, session text not null, memory text not null, date text not null);",
-        )?;
-        let offsets = state
-            .prepare("select path, pos from files")?
-            .query_map([], |r| Ok((PathBuf::from(r.get::<_, String>(0)?), r.get::<_, i64>(1)? as u64)))?
+        state.busy_timeout(std::time::Duration::from_secs(10))?;
+        state.execute_batch(STATE_SCHEMA)?;
+        let files = state
+            .prepare("select path, pos, head from files")?
+            .query_map([], |r| Ok((PathBuf::from(r.get::<_, String>(0)?), (r.get::<_, i64>(1)? as u64, r.get(2)?))))?
             .collect::<Result<_, _>>()?;
         let routes = state
             .prepare("select session, memory from assignments order by date, rowid")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
-        Ok(Ingest { state, offsets, routes, writers: HashMap::new(), host: store::host() })
+        Ok(Ingest { state, files, routes, writers: HashMap::new(), host: store::host(), routed: vec![], moves: vec![] })
     }
 
-    fn writer(&mut self, name: &str) -> rusqlite::Result<&mut Writer> {
+    pub fn writer(&mut self, name: &str) -> rusqlite::Result<&mut Writer> {
         if !self.writers.contains_key(name) {
             self.writers.insert(name.to_owned(), Writer::open(name)?);
         }
         Ok(self.writers.get_mut(name).unwrap())
     }
 
-    /// Take in whatever the logs have gained since the last pass.
-    pub fn pass(&mut self, format: &dyn Format) -> rusqlite::Result<Pass> {
+    pub fn memory_of(&self, session: &str) -> String {
+        self.routes.get(session).cloned().unwrap_or_else(|| DEFAULT_MEMORY.to_owned())
+    }
+
+    /// File one record: note a route or a move it carries, then store it in
+    /// its session's memory. Returns whether the message was new.
+    pub fn file(&mut self, r: Record) -> rusqlite::Result<bool> {
+        let session = r.message.session.clone();
+        // An assignment is recorded only when it changes the session's memory.
+        if let Some(to) = r.route.filter(|n| store::valid_name(n) && self.routes.get(&session) != Some(n)) {
+            self.routes.insert(session.clone(), to.clone());
+            let m = &r.message;
+            self.routed.push([store::global_uid(&self.host, m), self.host.clone(), m.harness.to_owned(), session.clone(), to, m.date.clone()]);
+        }
+        let memory = self.memory_of(&session);
+        if let Some(mv) = r.moving.filter(|mv| store::valid_name(&mv.to)) {
+            self.moves.push((store::global_uid(&self.host, &r.message), session, memory.clone(), mv, r.message.date.clone()));
+        }
+        let host = self.host.clone();
+        self.writer(&memory)?.add(&host, &r.message)
+    }
+
+    /// Commit the memories, then the events and the position reached.
+    fn commit(&mut self, position: Option<(&Path, u64, &[u8])>) -> rusqlite::Result<()> {
+        for w in self.writers.values_mut() {
+            w.commit()?;
+        }
+        let tx = self.state.transaction()?;
+        if let Some((path, pos, head)) = position {
+            tx.execute("insert or replace into files values(?,?,?)", params![path.to_string_lossy(), pos as i64, head])?;
+        }
+        for a in self.routed.drain(..) {
+            tx.execute("insert or ignore into assignments values(?,?,?,?,?,?)", rusqlite::params_from_iter(a))?;
+        }
+        for (uid, session, source, mv, date) in self.moves.drain(..) {
+            tx.execute(
+                "insert or ignore into moves(uid, session, source, from_id, to_id, target, date) values(?,?,?,?,?,?,?)",
+                params![uid, session, source, mv.from_id, mv.to_id, mv.to, date],
+            )?;
+        }
+        tx.commit()?;
+        self.apply_moves()
+    }
+
+    /// Carry out the moves not yet done. A move copies the range into the
+    /// target memory and marks it moved out of the source; neither memory's
+    /// message rows are changed or deleted.
+    fn apply_moves(&mut self) -> rusqlite::Result<()> {
+        let pending: Vec<(String, String, String, i64, i64, String)> = self
+            .state
+            .prepare("select uid, session, source, from_id, to_id, target from moves where done=0 order by date, rowid")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+            .collect::<Result<_, _>>()?;
+        for (uid, _session, source, a, b, target) in pending {
+            if source != target {
+                let rows = self.writer(&source)?.range(a, b)?;
+                self.writer(&target)?.take_in(&rows)?;
+                self.writer(&target)?.commit()?;
+                self.writer(&source)?.mark_moved(&rows, &target)?;
+                self.writer(&source)?.commit()?;
+            }
+            self.state.execute("update moves set done=1 where uid=?", [uid])?;
+        }
+        Ok(())
+    }
+
+    pub fn pass(&mut self, source: &Source) -> rusqlite::Result<Pass> {
+        match source {
+            Source::Lines(f) => self.pass_lines(f.as_ref()),
+            Source::Table(t) => self.pass_table(t.as_ref()),
+        }
+    }
+
+    /// Take in whatever the log files have gained since the last pass.
+    fn pass_lines(&mut self, format: &dyn Format) -> rusqlite::Result<Pass> {
         let mut done = Pass::default();
-        let mut routed: Vec<[String; 6]> = Vec::new();
         let mut records = Vec::new();
         for path in format.files() {
             let Ok(meta) = std::fs::metadata(&path) else { continue };
             let size = meta.len();
-            let mut pos = self.offsets.get(&path).copied().unwrap_or(0);
+            let (mut pos, head) = self.files.get(&path).cloned().unwrap_or_default();
             if size == pos {
                 continue;
             }
-            if size < pos {
+            let Ok(file) = std::fs::File::open(&path) else { continue };
+            let mut reader = BufReader::with_capacity(1 << 20, file);
+            let mut first = Vec::new();
+            if reader.read_until(b'\n', &mut first).is_err() || first.last() != Some(&b'\n') {
+                continue; // the first line is still being written
+            }
+            let now = first[..first.len().min(HEAD)].to_vec();
+            if size < pos || (!head.is_empty() && now != head) {
                 pos = 0; // rewritten: read again; known messages are skipped by uid
             }
-            let Ok(mut file) = std::fs::File::open(&path) else { continue };
-            if file.seek(SeekFrom::Start(pos)).is_err() {
-                continue;
-            }
             let start = pos;
-            let mut reader = BufReader::with_capacity(1 << 20, file);
-            let mut line = Vec::new();
-            loop {
-                line.clear();
-                match reader.read_until(b'\n', &mut line) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
-                }
-                if line.last() != Some(&b'\n') {
-                    break; // a line still being written
-                }
-                pos += line.len() as u64;
-                records.clear();
-                format.parse(&path, &line, &mut records);
-                for r in records.drain(..) {
-                    let session = r.message.session.clone();
-                    // An assignment is recorded only when it changes the session's memory.
-                    if let Some(to) = r.route.filter(|n| store::valid_name(n) && self.routes.get(&session) != Some(n)) {
-                        self.routes.insert(session.clone(), to.clone());
-                        let m = &r.message;
-                        routed.push([store::global_uid(&self.host, m), self.host.clone(), m.harness.to_owned(), session.clone(), to, m.date.clone()]);
+            match format.begin(&path, &first) {
+                None => pos = size, // left out: remember the size so it is not looked at again until it grows
+                Some(session) => {
+                    let mut line = Vec::new();
+                    if pos == 0 {
+                        line = std::mem::take(&mut first);
+                    } else if reader.seek(SeekFrom::Start(pos)).is_err() || reader.read_until(b'\n', &mut line).is_err() {
+                        continue;
                     }
-                    let memory = self.routes.get(&session).cloned().unwrap_or_else(|| DEFAULT_MEMORY.to_owned());
-                    let host = self.host.clone();
-                    if self.writer(&memory)?.add(&host, &r.message)? {
-                        done.messages += 1;
+                    while line.last() == Some(&b'\n') {
+                        pos += line.len() as u64;
+                        records.clear();
+                        format.parse(&path, &session, &line, &mut records);
+                        for r in records.drain(..) {
+                            if self.file(r)? {
+                                done.messages += 1;
+                            }
+                        }
+                        line.clear();
+                        if reader.read_until(b'\n', &mut line).is_err() {
+                            break;
+                        }
                     }
                 }
             }
-            if pos != start {
+            if pos != start || now != head {
                 done.files += 1;
-                done.bytes += pos - start;
-                self.offsets.insert(path.clone(), pos);
+                done.bytes += pos.saturating_sub(start);
+                self.files.insert(path.clone(), (pos, now.clone()));
                 // Commit file by file: the memories first, then the offset.
-                for w in self.writers.values_mut() {
-                    w.commit()?;
-                }
-                let tx = self.state.transaction()?;
-                tx.execute("insert or replace into files values(?,?)", params![path.to_string_lossy(), pos as i64])?;
-                for a in routed.drain(..) {
-                    tx.execute("insert or ignore into assignments values(?,?,?,?,?,?)", rusqlite::params_from_iter(a))?;
-                }
-                tx.commit()?;
+                self.commit(Some((&path, pos, &now)))?;
             }
         }
         Ok(done)
+    }
+
+    fn pass_table(&mut self, table: &dyn Table) -> rusqlite::Result<Pass> {
+        let mut done = Pass::default();
+        for db in table.databases() {
+            let cursor = self.files.get(&db).map_or(0, |f| f.0 as i64);
+            let mut records = Vec::new();
+            let next = match table.read(&db, cursor, &mut records) {
+                Ok(n) => n,
+                // Another program owns the file; a busy or half-written moment passes.
+                Err(e) => {
+                    eprintln!("{}: {e}", db.display());
+                    continue;
+                }
+            };
+            for r in records {
+                if self.file(r)? {
+                    done.messages += 1;
+                }
+            }
+            if next != cursor {
+                done.files += 1;
+                self.files.insert(db.clone(), (next as u64, vec![]));
+                self.commit(Some((&db, next as u64, &[])))?;
+            }
+        }
+        Ok(done)
+    }
+
+    /// Commit what `file` took in outside a pass (the backfill).
+    pub fn finish(&mut self) -> rusqlite::Result<()> {
+        self.commit(None)
+    }
+}
+
+/// What a tool call means to hippo2, by its name in any harness's log
+/// (memory_use, mcp__hippo2__memory_use, hippo2_memory_use, ...): the memory a
+/// memory_use call routes its session to, or the move a memory_move call asks
+/// for. Arguments may come as an object or as a JSON string.
+pub fn tool_effect(name: &str, args: &serde_json::Value) -> (Option<String>, Option<Move>) {
+    let parsed;
+    let args = match args.as_str() {
+        Some(s) => {
+            parsed = serde_json::from_str(s).unwrap_or_default();
+            &parsed
+        }
+        None => args,
+    };
+    let is = |tool: &str| name == tool || b"_./:-".iter().any(|&c| name.len() > tool.len() && name.ends_with(tool) && name.as_bytes()[name.len() - tool.len() - 1] == c);
+    if is("memory_use") {
+        return (args["name"].as_str().map(|n| n.trim().to_lowercase()), None);
+    }
+    if is("memory_move") {
+        let (Some(from_id), Some(to_id), Some(to)) = (args["from_id"].as_i64(), args["to_id"].as_i64(), args["memory"].as_str()) else {
+            return (None, None);
+        };
+        return (None, Some(Move { from_id, to_id, to: to.trim().to_lowercase() }));
+    }
+    (None, None)
+}
+
+/// A tool call as a record: "name {arguments}", with what it means to hippo2.
+pub fn tool_record(message: Message, name: &str, args: &serde_json::Value) -> Record {
+    let (route, moving) = tool_effect(name, args);
+    Record { message, route, moving }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reads_memory_tools_by_name_in_any_harness() {
+        assert_eq!(tool_effect("mcp__hippo2__memory_use", &json!({"name": "Tutor"})).0.as_deref(), Some("tutor"));
+        assert_eq!(tool_effect("hippo2_memory_use", &json!("{\"name\":\"jobs\"}")).0.as_deref(), Some("jobs"));
+        assert_eq!(tool_effect("not_memory_user", &json!({"name": "x"})).0, None);
+        assert_eq!(tool_effect("xmemory_use", &json!({"name": "x"})).0, None);
+        let mv = tool_effect("memory_move", &json!({"from_id": 4, "to_id": 9, "memory": "tutor"})).1;
+        assert_eq!(mv, Some(Move { from_id: 4, to_id: 9, to: "tutor".into() }));
+    }
+}
+
+/// A stable id for a log line that carries none of its own: FNV-1a over its
+/// bytes. Log files are append-only, so a line's bytes never change.
+pub fn line_id(line: &[u8]) -> String {
+    let h = line.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
+    format!("{h:016x}")
+}
+
+/// A folder under the home directory, or the path an environment variable names.
+pub fn home_dir(var: &str, rel: &str) -> PathBuf {
+    std::env::var_os(var).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(rel))
+}
+
+/// Every file named by `keep` under `root`, `depth` folders down.
+pub fn files_at(root: &Path, depth: usize, keep: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let mut level = vec![root.to_path_buf()];
+    for _ in 0..depth {
+        level = level.iter().flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path())).filter(|p| p.is_dir()).collect();
+    }
+    level.iter().flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path())).filter(|p| keep(p)).collect()
+}
+
+/// Text blocks of a content array joined, or a string as it is.
+pub fn text_of(v: &serde_json::Value, key: &str) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(parts) => parts.iter().filter_map(|p| p[key].as_str()).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Ingest, rescans, the backfill and moves against a real store. One test,
+/// since the store's location is process-wide (HIPPO2_HOME).
+#[cfg(test)]
+mod store_tests {
+    use super::*;
+    use crate::claude::ClaudeCode;
+    use std::io::Write;
+
+    fn line(uuid: &str, kind: &str, date: &str, content: &str) -> String {
+        format!(r#"{{"type":"{kind}","uuid":"{uuid}","sessionId":"s1","timestamp":"{date}","message":{{"content":{content}}}}}"#) + "\n"
+    }
+
+    fn rows(memory: &str) -> Vec<(i64, String)> {
+        let c = store::open_read(memory).unwrap().unwrap();
+        c.prepare("select i, text from m order by i").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn ingests_rescans_backfills_and_moves() {
+        let dir = std::env::temp_dir().join(format!("hippo2-test-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log = dir.join("projects/p/s1.jsonl");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        // SAFETY: the only test that reads HIPPO2_HOME.
+        unsafe { std::env::set_var("HIPPO2_HOME", dir.join("home")) };
+        let src = Source::Lines(Box::new(ClaudeCode { root: dir.join("projects") }));
+        let mut ing = Ingest::open().unwrap();
+
+        let mut text = line("u1", "user", "2026-11-12T13:00:00.000Z", r#""first question""#) + &line("u2", "assistant", "2026-11-12T13:00:05.000Z", r#"[{"type":"text","text":"first answer"}]"#);
+        std::fs::write(&log, &text).unwrap();
+        assert_eq!(ing.pass(&src).unwrap().messages, 2);
+        // A line still being written waits; once whole it is taken.
+        let third = line("u3", "user", "2026-11-12T13:01:00.000Z", r#""second question""#);
+        std::fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(&third.as_bytes()[..20]).unwrap();
+        assert_eq!(ing.pass(&src).unwrap().messages, 0);
+        std::fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(&third.as_bytes()[20..]).unwrap();
+        assert_eq!(ing.pass(&src).unwrap().messages, 1);
+        text += &third;
+
+        // Rewritten with a new head and the same length: read again, nothing doubled, the new line kept.
+        let rewritten = line("u0", "user", "2026-11-12T12:59:00.000Z", r#""zeroth question""#) + &text;
+        std::fs::write(&log, rewritten.as_bytes()).unwrap();
+        assert_eq!(ing.pass(&src).unwrap().messages, 1);
+        // Shrunk: read again from the start, nothing new.
+        std::fs::write(&log, &text).unwrap();
+        assert_eq!(ing.pass(&src).unwrap().messages, 0);
+        assert_eq!(rows("main").len(), 4);
+
+        // The backfill: a live session is left alone, a repeat and an off-record session are skipped, a rerun adds nothing.
+        let old = dir.join("old");
+        std::fs::create_dir_all(old.join("main")).unwrap();
+        let rec = |i: i64, s: &str, text: &str| format!(r#"{{"i":{i},"kind":"user","text":"{text}","date":"2026-07-14T08:59:14-04:00","src":{{"h":"claude","s":"{s}"}}}}"#);
+        let day = [rec(1, "s1", "first question"), rec(2, "gone", "launch the ship"), rec(3, "gone", "launch the ship"), rec(4, "secret", "x"), rec(5, "gone", "status?")].join("\n");
+        std::fs::write(old.join("main/2026-07-14.jsonl"), day).unwrap();
+        std::fs::write(old.join("offrecord.jsonl"), r##"{"harness":"claude","session":"secret","marker":"#offrecord"}"##).unwrap();
+        let r = crate::backfill::run(&mut ing, &old).unwrap();
+        assert_eq!((r.read, r.added, r.live_sessions, r.duplicates, r.off_record), (5, 2, 1, 1, 1));
+        assert_eq!(crate::backfill::run(&mut ing, &old).unwrap().added, 0);
+        assert_eq!(rows("main").len(), 6);
+
+        // memory_move: the first two messages of s1 go to tutor and leave main's view.
+        let ids: Vec<i64> = rows("main").iter().filter(|r| r.1.starts_with("first")).map(|r| r.0).collect();
+        let call = |uuid: &str, name: &str, input: &str| line(uuid, "assistant", "2026-11-12T13:02:00.000Z", &format!(r#"[{{"type":"tool_use","name":"{name}","input":{input}}}]"#));
+        let mv = call("u4", "mcp__hippo2__memory_move", &format!(r#"{{"from_id":{},"to_id":{},"memory":"tutor"}}"#, ids[0], ids[1]));
+        std::fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(mv.as_bytes()).unwrap();
+        ing.pass(&src).unwrap();
+        assert!(rows("main").iter().all(|r| !r.1.starts_with("first")));
+        let tutor = rows("tutor");
+        assert_eq!(tutor.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(), ["first question", "first answer"]);
+        // Switched to tutor, the session moves them back: main shows them again.
+        let back = call("u5", "mcp__hippo2__memory_use", r#"{"name":"tutor"}"#)
+            + &call("u6", "mcp__hippo2__memory_move", &format!(r#"{{"from_id":{},"to_id":{},"memory":"main"}}"#, tutor[0].0, tutor[1].0));
+        std::fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(back.as_bytes()).unwrap();
+        ing.pass(&src).unwrap();
+        assert_eq!(rows("main").iter().filter(|r| r.1.starts_with("first")).count(), 2);
+        assert!(rows("tutor").iter().all(|r| !r.1.starts_with("first")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -10,6 +10,9 @@ use std::fmt::Write;
 use std::sync::LazyLock;
 
 type R<T> = rusqlite::Result<T>;
+/// A range of stored times, [start, end).
+type Span = (String, String);
+type Lists = HashMap<&'static str, Vec<i64>>;
 
 static STOP: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     "a an the of to in on at for from by with and or not is are was were be been do does did done have has had i me my we our us you your it
@@ -204,7 +207,7 @@ impl Memory<'_> {
     /// Days the words name ("October 9", "Oct 9", 2026-10-09) as time ranges
     /// that hold messages, and the other words. A day without a year is that
     /// day in any year the memory spans.
-    fn named_days(&self, words: &[String]) -> R<(Vec<(String, String)>, Vec<String>)> {
+    fn named_days(&self, words: &[String]) -> R<(Vec<Span>, Vec<String>)> {
         let (mut out, mut keep) = (vec![], vec![]);
         let day = Regex::new(r"^(\d{1,2})(st|nd|rd|th)?$").unwrap();
         let years: (Option<String>, Option<String>) = self.c.query_row("select min(date), max(date) from m", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -287,10 +290,10 @@ impl Memory<'_> {
     }
 
     /// Passages worth ranking, and the ranked lists of messages they come from.
-    fn gather(&self, ts: &[Term], days: &[(String, String)], lo: &str, hi: &str, kinds: &[String], tool: bool) -> R<(HashMap<i64, Row>, HashMap<&'static str, Vec<i64>>)> {
+    fn gather(&self, ts: &[Term], days: &[Span], (lo, hi): (&str, &str), kinds: &[String], tool: bool) -> R<(HashMap<i64, Row>, Lists)> {
         let live: Vec<&Term> = ts.iter().filter(|t| t.df > 0).collect();
         let mut rows: HashMap<i64, Row> = HashMap::new();
-        let mut lists: HashMap<&'static str, Vec<i64>> = HashMap::new();
+        let mut lists: Lists = HashMap::new();
         if live.is_empty() {
             return Ok((rows, lists));
         }
@@ -370,9 +373,9 @@ impl Memory<'_> {
 
     /// Reciprocal-rank fusion of the lists: a message several lists rank high
     /// beats one a single list ranks first.
-    fn ranked(&self, ts: &[Term], days: &[(String, String)], lo: &str, hi: &str, kinds: &[String], tool: bool, n_pass: i64) -> R<Vec<Hit>> {
+    fn ranked(&self, ts: &[Term], days: &[Span], span: (&str, &str), kinds: &[String], tool: bool, n_pass: i64) -> R<Vec<Hit>> {
         const WEIGHT: [(&str, f64, usize); 5] = [("bm25", 1.3, 40), ("cover", 1.0, 40), ("exact", 1.4, 30), ("day", 1.3, 12), ("new", 1.0, 10)];
-        let (rows, mut lists) = self.gather(ts, days, lo, hi, kinds, tool)?;
+        let (rows, mut lists) = self.gather(ts, days, span, kinds, tool)?;
         let mut hits = self.score(&rows, ts, n_pass)?;
         let mut cover: Vec<i64> = hits.keys().copied().collect();
         cover.sort_by(|a, b| hits[b].s.total_cmp(&hits[a].s).then(a.cmp(b)));
@@ -430,7 +433,7 @@ impl Memory<'_> {
     }
 
     #[allow(clippy::type_complexity)]
-    fn query(&self, a: &mut Vec<String>, o: &mut String) -> R<(Vec<Term>, Vec<(String, String)>, String, String, Option<Vec<String>>, i64)> {
+    fn query(&self, a: &mut Vec<String>, o: &mut String) -> R<(Vec<Term>, Vec<Span>, String, String, Option<Vec<String>>, i64)> {
         let (lo, hi) = self.span(a)?;
         let only = Self::kinds(a);
         let mut notes = vec![];
@@ -474,9 +477,9 @@ impl Memory<'_> {
             return Ok(());
         }
         let conv_kinds: Vec<String> = only.clone().unwrap_or_else(|| CONVERSATION.iter().map(|s| s.to_string()).collect());
-        let conv = self.ranked(&ts, &days, &lo, &hi, &conv_kinds, false, n_pass)?;
+        let conv = self.ranked(&ts, &days, (&lo, &hi), &conv_kinds, false, n_pass)?;
         let all: Vec<String> = CONVERSATION.iter().map(|s| s.to_string()).collect();
-        let tool = if only.is_some() { vec![] } else { self.ranked(&ts, &days, &lo, &hi, &all, true, n_pass)? };
+        let tool = if only.is_some() { vec![] } else { self.ranked(&ts, &days, (&lo, &hi), &all, true, n_pass)? };
         if conv.is_empty() && tool.is_empty() {
             let raws: Vec<&str> = ts.iter().map(|t| t.raw.as_str()).collect();
             let range = if !lo.is_empty() || hi != "~" { format!(" between {} and {}", when(&lo), when(hi.trim_end_matches('~'))) } else { String::new() };
@@ -558,12 +561,12 @@ impl Memory<'_> {
                 }
             }
         }
-        if let Some(t0) = tool.first() {
-            if best.is_empty() || t0.s >= 0.75 * top {
-                o.push_str("FROM TOOL CALLS AND THEIR OUTPUT:\n");
-                for h in tool.iter().take(if best.is_empty() { 5 } else { 2 }) {
-                    writeln!(o, "{}", self.show(h, 500)?).unwrap();
-                }
+        if let Some(t0) = tool.first()
+            && (best.is_empty() || t0.s >= 0.75 * top)
+        {
+            o.push_str("FROM TOOL CALLS AND THEIR OUTPUT:\n");
+            for h in tool.iter().take(if best.is_empty() { 5 } else { 2 }) {
+                writeln!(o, "{}", self.show(h, 500)?).unwrap();
             }
         }
         Ok(())
@@ -576,7 +579,7 @@ impl Memory<'_> {
             return Ok(o + "timeline needs words: timeline WORDS\n");
         }
         let kinds = only.unwrap_or_else(|| CONVERSATION.iter().map(|s| s.to_string()).collect());
-        let pool = self.ranked(&ts, &days, &lo, &hi, &kinds, false, n_pass)?;
+        let pool = self.ranked(&ts, &days, (&lo, &hi), &kinds, false, n_pass)?;
         if pool.is_empty() {
             return Ok(o + "nothing matches in the conversation; try recall\n");
         }

@@ -80,7 +80,7 @@ impl Format for Libri {
         out
     }
 
-    fn parse(&self, path: &Path, line: &[u8], out: &mut Vec<Record>) {
+    fn parse(&self, path: &Path, _session: &str, line: &[u8], out: &mut Vec<Record>) {
         let Ok(x) = serde_json::from_slice::<Value>(line) else { return };
         if x["src"]["h"].as_str().is_some_and(|h| h != "yeoman") {
             return;
@@ -98,10 +98,9 @@ impl Format for Libri {
             _ => return,
         };
         let Some((memory, session)) = self.place(path, &x) else { return };
-        out.push(Record {
-            message: Message { uid: i.to_string(), harness: "libri", session, kind, date, text: text.to_owned() },
-            route: (memory != DEFAULT_MEMORY).then(|| memory.to_owned()),
-        });
+        let mut r = Record::new(Message { uid: i.to_string(), harness: "libri", session, kind, date, text: text.to_owned() });
+        r.route = (memory != DEFAULT_MEMORY).then(|| memory.to_owned());
+        out.push(r);
     }
 }
 
@@ -133,7 +132,7 @@ mod tests {
 
     fn parse(path: &str, line: &str) -> Vec<Record> {
         let mut out = Vec::new();
-        reader().parse(Path::new(path), line.as_bytes(), &mut out);
+        reader().parse(Path::new(path), "", line.as_bytes(), &mut out);
         out
     }
 

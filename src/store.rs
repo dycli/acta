@@ -1,8 +1,12 @@
 //! One memory: a SQLite file holding every message verbatim, an FTS5 index
 //! over passages of it, and the conversation's own vocabulary for spelling
 //! repair. Only the daemon writes; readers open it read-only (WAL).
+//!
+//! `msg` is append-only. A message moved to another memory (memory_move)
+//! stays in `msg` and is listed in `moved`; readers use the view `m`, which
+//! leaves moved messages out.
 
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -15,9 +19,11 @@ const PASSAGE: usize = 1600;
 
 const SCHEMA: &str = "
 pragma journal_mode=wal;
-create table if not exists m(i integer primary key, uid text unique not null, host text not null, harness text not null, session text not null, kind text not null, date text not null, text text not null);
-create index if not exists m_date on m(date);
-create index if not exists m_session on m(session, i);
+create table if not exists msg(i integer primary key, uid text unique not null, host text not null, harness text not null, session text not null, kind text not null, date text not null, text text not null);
+create index if not exists msg_date on msg(date);
+create index if not exists msg_session on msg(session, i);
+create table if not exists moved(mid integer primary key, memory text not null);
+create view if not exists m as select * from msg where i not in (select mid from moved);
 create table if not exists p(id integer primary key, mid integer not null, start integer not null, len integer not null);
 create index if not exists p_mid on p(mid);
 create virtual table if not exists f using fts5(text, content='', tokenize='porter unicode61');
@@ -76,6 +82,17 @@ pub struct Message {
     pub text: String,
 }
 
+/// A stored message, with its global uid.
+pub struct Stored {
+    pub uid: String,
+    pub host: String,
+    pub harness: String,
+    pub session: String,
+    pub kind: String,
+    pub date: String,
+    pub text: String,
+}
+
 /// A memory open for writing, inside one transaction until `commit`.
 pub struct Writer {
     c: Connection,
@@ -96,12 +113,24 @@ impl Writer {
 
     /// Store a message unless its uid is already stored. Returns whether it was new.
     pub fn add(&mut self, host: &str, m: &Message) -> rusqlite::Result<bool> {
+        self.add_row(&Stored {
+            uid: global_uid(host, m),
+            host: host.to_owned(),
+            harness: m.harness.to_owned(),
+            session: m.session.clone(),
+            kind: m.kind.to_owned(),
+            date: m.date.clone(),
+            text: m.text.clone(),
+        })
+    }
+
+    fn add_row(&mut self, m: &Stored) -> rusqlite::Result<bool> {
         if m.text.trim().is_empty() {
             return Ok(false);
         }
         let n = self.c.execute(
-            "insert or ignore into m(uid, host, harness, session, kind, date, text) values(?,?,?,?,?,?,?)",
-            params![global_uid(host, m), host, m.harness, m.session, m.kind, m.date, m.text],
+            "insert or ignore into msg(uid, host, harness, session, kind, date, text) values(?,?,?,?,?,?,?)",
+            params![m.uid, m.host, m.harness, m.session, m.kind, m.date, m.text],
         )?;
         if n == 0 {
             return Ok(false);
@@ -113,7 +142,7 @@ impl Writer {
             ip.execute(params![mid, s as i64, l as i64])?;
             ifts.execute(params![self.c.last_insert_rowid(), &m.text[s..s + l]])?;
         }
-        if CONVERSATION.contains(&m.kind) {
+        if CONVERSATION.contains(&m.kind.as_str()) {
             let mut seen = std::collections::HashSet::new();
             for w in vocabulary_words(&m.text) {
                 if seen.insert(w.clone()) {
@@ -123,6 +152,56 @@ impl Writer {
         }
         self.added += 1;
         Ok(true)
+    }
+
+    /// Whether a message from the same session at the same second, of the
+    /// same kind and text, is already stored: the backfill's duplicate check.
+    pub fn holds(&self, m: &Message) -> rusqlite::Result<bool> {
+        self.c
+            .query_row(
+                "select 1 from msg where date=? and session=? and kind=? and text=? limit 1",
+                params![m.date, m.session, m.kind, m.text],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|x| x.is_some())
+    }
+
+    /// Whether a session is stored from its live log (not from the backfill).
+    pub fn has_live_session(&self, harness: &str, session: &str) -> rusqlite::Result<bool> {
+        self.c
+            .query_row("select 1 from msg where session=? and harness=? and uid not glob '*:hippo:*' limit 1", params![session, harness], |_| Ok(()))
+            .optional()
+            .map(|x| x.is_some())
+    }
+
+    /// The messages of a's session from a to b that are here (not moved out).
+    pub fn range(&self, a: i64, b: i64) -> rusqlite::Result<Vec<(i64, Stored)>> {
+        let mut st = self.c.prepare(
+            "select i, uid, host, harness, session, kind, date, text from m where session=(select session from msg where i=?1) and i between ?1 and ?2 order by i",
+        )?;
+        st.query_map(params![a.min(b), a.max(b)], |r| {
+            Ok((r.get(0)?, Stored { uid: r.get(1)?, host: r.get(2)?, harness: r.get(3)?, session: r.get(4)?, kind: r.get(5)?, date: r.get(6)?, text: r.get(7)? }))
+        })?
+        .collect()
+    }
+
+    /// Take in messages moved here from another memory. One moved here
+    /// before and away again is simply shown again.
+    pub fn take_in(&mut self, rows: &[(i64, Stored)]) -> rusqlite::Result<()> {
+        for (_, m) in rows {
+            if !self.add_row(m)? {
+                self.c.execute("delete from moved where mid=(select i from msg where uid=?)", [&m.uid])?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn mark_moved(&mut self, rows: &[(i64, Stored)], to: &str) -> rusqlite::Result<()> {
+        for (i, _) in rows {
+            self.c.execute("insert or replace into moved values(?,?)", params![i, to])?;
+        }
+        Ok(())
     }
 
     /// Fold the vocabulary counts in and commit everything added since the last commit.

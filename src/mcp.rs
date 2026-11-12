@@ -15,7 +15,7 @@ This server is the long-term memory: every past conversation kept word for word 
 
 Tools: recall WORDS first (best and latest matches, the user's own messages, matches in tool output, the days the subject came up). Use words the chat itself would use: names, ids, file names. In the query: 'exact phrase' in quotes, // OTHER WORDS for a second search in one call, --on 2026-10-09 for one day, --from X --to Y for a range (dates or message ids), --kind user for only the user's messages, --new or --old for strong matches newest or oldest first. open IDS shows messages whole with the message before and the three after; several in one call. around ID, timeline WORDS, day DATE, grep REGEX.
 
-Memories: this session files to memory 'main' and reads from it until memory_use(name) is called; after that both its new turns and its reads use that memory. Call memory_use when the user names the memory to work in (for example tutor or jobs), and again whenever they switch.
+Memories: this session files to memory 'main' and reads from it until memory_use(name) is called; after that both its new turns and its reads use that memory. Call memory_use when the user names the memory to work in (for example tutor or jobs), and again whenever they switch. If turns went to the wrong memory, memory_move(from_id, to_id, memory) refiles them.
 
 How to answer from memory:
 1. If the recent thread holds the answer whole, answer with no tool call.
@@ -42,7 +42,9 @@ fn tools() -> Value {
         {"name": "grep", "description": "Messages matching a regular expression (case-insensitive), newest first.",
          "inputSchema": s(json!({"pattern": {"type": "string"}}), &["pattern"])},
         {"name": "memory_use", "description": "Switch this session to a named memory (main, tutor, jobs, ...): its turns are filed there and reads come from there until switched again. Created if new.",
-         "inputSchema": s(json!({"name": {"type": "string", "description": "lower-case letters, digits, dashes"}}), &["name"])}
+         "inputSchema": s(json!({"name": {"type": "string", "description": "lower-case letters, digits, dashes"}}), &["name"])},
+        {"name": "memory_move", "description": "Refile messages of one session that went to the wrong memory: from_id through to_id (ids as recall and open show them, in the memory this session reads) move to the named memory. The move is recorded as an event; nothing is deleted.",
+         "inputSchema": s(json!({"from_id": {"type": "integer"}, "to_id": {"type": "integer"}, "memory": {"type": "string", "description": "the memory to move them to"}}), &["from_id", "to_id", "memory"])}
     ])
 }
 
@@ -56,6 +58,9 @@ pub fn call(memory: &mut String, name: &str, a: &Value) -> Result<String, String
         let known = store::memories();
         let state = if known.contains(memory) { "existing" } else { "new; it is created when this session's next turn is filed" };
         return Ok(format!("This session now files to and reads from memory '{memory}' ({state}). Memories: {}", known.join(", ")));
+    }
+    if name == "memory_move" {
+        return check_move(memory, a);
     }
     let c = match store::open_read(memory) {
         Ok(Some(c)) => c,
@@ -74,6 +79,33 @@ pub fn call(memory: &mut String, name: &str, a: &Value) -> Result<String, String
         _ => return Err(format!("no such tool: {name}")),
     };
     r.map_err(|e| format!("{name} could not do that ({e})"))
+}
+
+/// The daemon carries out a move when it files this call from the session's
+/// log; here the call is only checked, so the model hears what will move.
+fn check_move(memory: &str, a: &Value) -> Result<String, String> {
+    let to = a["memory"].as_str().unwrap_or("").trim().to_lowercase();
+    let (Some(from_id), Some(to_id)) = (a["from_id"].as_i64(), a["to_id"].as_i64()) else {
+        return Err("memory_move needs from_id and to_id".into());
+    };
+    if !store::valid_name(&to) {
+        return Err(format!("'{to}' is not a memory name: lower-case letters, digits and dashes"));
+    }
+    if to == memory {
+        return Err(format!("those messages are already in '{memory}'"));
+    }
+    let Ok(Some(c)) = store::open_read(memory) else { return Err(format!("memory '{memory}' holds nothing yet")) };
+    let session = |i: i64| c.query_row("select session from m where i=?", [i], |r| r.get::<_, String>(0)).ok();
+    let (Some(s1), Some(s2)) = (session(from_id), session(to_id)) else {
+        return Err(format!("{from_id} or {to_id} is not a message in '{memory}'"));
+    };
+    if s1 != s2 {
+        return Err("from_id and to_id are in different sessions; move each session's part separately".into());
+    }
+    let n: i64 = c
+        .query_row("select count(*) from m where session=? and i between ? and ?", rusqlite::params![s1, from_id.min(to_id), from_id.max(to_id)], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    Ok(format!("{n} messages ({from_id} to {to_id}) move from '{memory}' to '{to}' once this call is filed, within seconds. They keep new ids there."))
 }
 
 /// The memory a resumed session was last switched to, from the daemon's

@@ -4,7 +4,7 @@
 //! (isMeta), model-written compaction summaries, attachments and bookkeeping
 //! records. Subagent logs (<session>/subagents/*.jsonl) are not read yet.
 
-use crate::ingest::{Format, Record};
+use crate::ingest::{Format, Record, tool_record};
 use crate::store::Message;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -35,7 +35,7 @@ impl Format for ClaudeCode {
         out
     }
 
-    fn parse(&self, _path: &Path, line: &[u8], out: &mut Vec<Record>) {
+    fn parse(&self, _path: &Path, _session: &str, line: &[u8], out: &mut Vec<Record>) {
         let Ok(x) = serde_json::from_slice::<Value>(line) else { return };
         let kind = x["type"].as_str().unwrap_or("");
         if !(kind == "user" || kind == "assistant")
@@ -57,23 +57,19 @@ impl Format for ClaudeCode {
             text,
         };
         match &x["message"]["content"] {
-            Value::String(s) => out.push(Record { message: message(0, if kind == "user" { "user" } else { "talk" }, s.clone()), route: None }),
+            Value::String(s) => out.push(Record::new(message(0, if kind == "user" { "user" } else { "talk" }, s.clone()))),
             Value::Array(blocks) => {
                 for (n, b) in blocks.iter().enumerate() {
                     match b["type"].as_str() {
                         Some("text") => {
                             let text = b["text"].as_str().unwrap_or("").to_owned();
-                            out.push(Record { message: message(n, if kind == "user" { "user" } else { "talk" }, text), route: None });
+                            out.push(Record::new(message(n, if kind == "user" { "user" } else { "talk" }, text)));
                         }
                         Some("tool_use") => {
                             let name = b["name"].as_str().unwrap_or("");
-                            // The model's own call to memory_use is what routes the session.
-                            let route = (name == "memory_use" || name.ends_with("__memory_use"))
-                                .then(|| b["input"]["name"].as_str().map(str::to_owned))
-                                .flatten();
-                            out.push(Record { message: message(n, "tool", format!("{name} {}", b["input"])), route });
+                            out.push(tool_record(message(n, "tool", format!("{name} {}", b["input"])), name, &b["input"]));
                         }
-                        Some("tool_result") => out.push(Record { message: message(n, "result", result_text(&b["content"])), route: None }),
+                        Some("tool_result") => out.push(Record::new(message(n, "result", result_text(&b["content"])))),
                         _ => {}
                     }
                 }

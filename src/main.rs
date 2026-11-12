@@ -2,10 +2,15 @@
 //! message verbatim in one SQLite file per memory, and serves read-only
 //! recall tools over MCP. No model is ever called.
 
+mod backfill;
 mod claude;
+mod codex;
 mod ingest;
 mod libri;
 mod mcp;
+mod muse;
+mod omp;
+mod opencode;
 mod search;
 mod spell;
 mod store;
@@ -16,13 +21,16 @@ use std::time::{Duration, Instant};
 const USAGE: &str = "\
 hippo2 serve [--interval SECONDS]   watch the harness logs and file new messages (default every 1 s)
 hippo2 ingest                       one ingest pass, then exit
+hippo2 backfill DIR                 import the harness history only the old hippo store DIR still holds (once)
 hippo2 mcp                          MCP server on stdio
 hippo2 memories                     list memories
 hippo2 [--memory NAME] recall WORDS | open ID... | around ID [K] | timeline WORDS | day DATE | grep REGEX
                                     the MCP tools from the command line (memory defaults to main)
-environment: HIPPO2_HOME (default ~/.local/share/hippo2), HIPPO2_CLAUDE_PROJECTS (default ~/.claude/projects),
-             HIPPO2_LIBRI_CONFIG (default /etc/libri/libri.toml; HIPPO2_OFF=libri skips Libri),
-             HIPPO2_OFF=spell (no spelling repair)";
+environment: HIPPO2_HOME (default ~/.local/share/hippo2); HIPPO2_TZ (days and times shown; default the system zone);
+             log locations HIPPO2_CLAUDE_PROJECTS (~/.claude/projects), HIPPO2_CODEX_HOME (~/.codex),
+             HIPPO2_OMP_SESSIONS (~/.omp/agent/sessions), HIPPO2_OPENCODE_DATA (~/.local/share/opencode),
+             HIPPO2_MUSE_SESSIONS (~/.local/share/muse/sessions), HIPPO2_LIBRI_CONFIG (/etc/libri/libri.toml);
+             HIPPO2_OFF=NAME,... turns off readers (claude-code, codex, omp, opencode, muse, libri) or spelling repair (spell)";
 
 fn main() {
     let mut a: Vec<String> = std::env::args().skip(1).collect();
@@ -37,6 +45,10 @@ fn main() {
     let result: Result<(), String> = match cmd.as_str() {
         "serve" => serve(a.iter().position(|x| x == "--interval").and_then(|k| a.get(k + 1)?.parse().ok()).unwrap_or(1.0)),
         "ingest" => run_pass(),
+        "backfill" => match a.first() {
+            Some(dir) => backfill(std::path::Path::new(dir)),
+            None => Err("backfill needs the old hippo store's folder, as in /etc/libri/libri.toml [hippo] dir".into()),
+        },
         "mcp" => mcp::serve().map_err(|e| e.to_string()),
         "memories" => {
             store::memories().iter().for_each(|m| println!("{m}"));
@@ -78,21 +90,39 @@ fn run_pass() -> Result<(), String> {
     let mut ing = ingest::Ingest::open().map_err(|e| e.to_string())?;
     for (name, src) in sources() {
         let t = Instant::now();
-        let p = ing.pass(src.as_ref()).map_err(|e| e.to_string())?;
+        let p = ing.pass(&src).map_err(|e| e.to_string())?;
         println!("{name}: {} files, {} MB, {} messages in {:.2} s", p.files, p.bytes / 1_000_000, p.messages, t.elapsed().as_secs_f64());
     }
+    Ok(())
+}
+
+fn backfill(dir: &std::path::Path) -> Result<(), String> {
+    // The live logs first: a session they hold is not imported.
+    run_pass()?;
+    let mut ing = ingest::Ingest::open().map_err(|e| e.to_string())?;
+    let t = Instant::now();
+    let r = backfill::run(&mut ing, dir)?;
+    println!(
+        "backfill: {} harness records read, {} added, {} sessions already held from live logs, {} duplicates, {} off the record, in {:.2} s",
+        r.read,
+        r.added,
+        r.live_sessions,
+        r.duplicates,
+        r.off_record,
+        t.elapsed().as_secs_f64()
+    );
     Ok(())
 }
 
 fn serve(interval: f64) -> Result<(), String> {
     let mut ing = ingest::Ingest::open().map_err(|e| e.to_string())?;
     let sources = sources();
-    // Polling a directory listing and file sizes each second costs under a
-    // millisecond for ~1,000 logs; inotify would add a dependency for no gain yet.
+    // Polling directory listings and file sizes each second costs a few
+    // milliseconds for ~5,000 logs; inotify would add a dependency for no gain yet.
     loop {
         for (name, src) in &sources {
             let t = Instant::now();
-            match ing.pass(src.as_ref()) {
+            match ing.pass(src) {
                 Ok(p) if p.messages > 0 => eprintln!("{name}: filed {} messages from {} files in {} ms", p.messages, p.files, t.elapsed().as_millis()),
                 Ok(_) => {}
                 Err(e) => eprintln!("{name}: ingest failed: {e}"),
@@ -102,15 +132,22 @@ fn serve(interval: f64) -> Result<(), String> {
     }
 }
 
-/// The logs this host has: Claude Code's always, Libri's stores when Libri is here.
-fn sources() -> Vec<(&'static str, Box<dyn ingest::Format>)> {
-    let mut out: Vec<(&'static str, Box<dyn ingest::Format>)> =
-        vec![("claude-code", Box::new(claude::ClaudeCode { root: claude::ClaudeCode::default_root() }))];
+/// The logs this host has. A reader whose logs are absent costs one failed
+/// directory listing a pass; Libri's is added only where Libri is configured.
+fn sources() -> Vec<(&'static str, ingest::Source)> {
+    use ingest::Source::{Lines, Table};
     let off = std::env::var("HIPPO2_OFF").unwrap_or_default();
-    if !off.split(',').any(|x| x == "libri")
-        && let Some(l) = libri::Libri::discover()
-    {
-        out.push(("libri", Box::new(l)));
+    let on = |name: &str| !off.split(',').any(|x| x == name);
+    let mut out: Vec<(&'static str, ingest::Source)> = vec![
+        ("claude-code", Lines(Box::new(claude::ClaudeCode { root: claude::ClaudeCode::default_root() }))),
+        ("codex", Lines(Box::new(codex::Codex { root: codex::Codex::default_root() }))),
+        ("omp", Lines(Box::new(omp::Omp { root: omp::Omp::default_root() }))),
+        ("muse", Lines(Box::new(muse::Muse { root: muse::Muse::default_root() }))),
+        ("opencode", Table(Box::new(opencode::OpenCode { root: opencode::OpenCode::default_root() }))),
+    ];
+    if let Some(l) = libri::Libri::discover() {
+        out.push(("libri", Lines(Box::new(l))));
     }
+    out.retain(|(name, _)| on(name));
     out
 }
