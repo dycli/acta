@@ -25,12 +25,14 @@ reminders, environment blocks), compaction summaries and subagent sessions.
 | `omp` (`src/omp.rs`) | `~/.omp/agent/sessions/*/*.jsonl` | |
 | `muse` (`src/muse.rs`) | `~/.local/share/muse/sessions/Y/M/D/<id>/session.jsonl` | run events only |
 | `opencode` (`src/opencode.rs`) | `~/.local/share/opencode/opencode.db`, `opencode-stable.db` | SQLite, read-only, past an update-time cursor |
-| `libri` (`src/libri.rs`) | Libri's chat and worker stores, from `/etc/libri/libri.toml` | Libri's own records only; delete with one module and one line in `sources()` |
+| `libri` (`src/libri.rs`) | Libri's chat stores and worker logs (`task/<id>/log.jsonl`, dated lines), from `/etc/libri/libri.toml` | Libri's own records only; delete with one module and one line in `sources()` |
 
-Libri's own turns are recorded once: Libri runs Claude Code without session
-persistence, Codex threads as ephemeral, omp with `--no-session`, and
-deletes its OpenCode sessions after each turn, so those harnesses' logs hold
-only sessions run directly. `HIPPO2_OFF=codex,...` turns readers off.
+Libri's own turns are recorded once, from Libri's record. Libri keeps one
+harness session per chat and worker and lists them in
+`<state>/sessions/<chat>.json`; their messages are dropped from the Claude
+Code and OpenCode logs as they are filed. Codex sessions with originator
+`libri` are left out whole. Libri keeps its omp, Pi and Muse sessions in its
+own state folder, which no reader looks at. `HIPPO2_OFF=codex,...` turns readers off.
 
 A log file is read from the byte offset reached last time. One that shrank
 or whose first bytes changed was rewritten and is read again from the start;
@@ -42,7 +44,9 @@ A session files to `main` until the model calls `memory_use(name)`; the
 daemon sees that call in the session log and files the session's turns from
 there on to `name`. The MCP server switches its reads at the same call, and
 a resumed Claude Code session reads its last memory again
-(CLAUDE_CODE_SESSION_ID).
+(CLAUDE_CODE_SESSION_ID). A host that runs a harness for a named memory sets
+`HIPPO2_MEMORY=<name>` on `hippo2 mcp`, which then starts there (Libri does,
+for a named memory's chat and workers; their turns file by Libri's record).
 
 A host can route folders: sessions run in a listed folder, or any folder
 below it, file to that folder's memory from their first message

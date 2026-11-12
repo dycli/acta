@@ -36,7 +36,7 @@ impl Format for ClaudeCode {
         out
     }
 
-    fn parse(&self, _path: &Path, _session: &str, line: &[u8], out: &mut Vec<Record>) {
+    fn parse(&self, _path: &Path, _session: &str, _at: u64, line: &[u8], out: &mut Vec<Record>) {
         let Ok(x) = serde_json::from_slice::<Value>(line) else { return };
         let kind = x["type"].as_str().unwrap_or("");
         if !(kind == "user" || kind == "assistant")

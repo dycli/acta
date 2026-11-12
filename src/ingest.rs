@@ -60,7 +60,9 @@ pub trait Format {
     fn directory(&self, _path: &Path, _first: &[u8]) -> Option<String> {
         None
     }
-    fn parse(&self, path: &Path, session: &str, line: &[u8], out: &mut Vec<Record>);
+    /// One complete line, which starts `at` bytes into the file: a stable id
+    /// for a log whose records carry none of their own.
+    fn parse(&self, path: &Path, session: &str, at: u64, line: &[u8], out: &mut Vec<Record>);
 }
 
 /// A harness that keeps its sessions in SQLite.
@@ -129,6 +131,8 @@ pub struct Ingest {
     moves: Vec<(String, String, String, Move, String)>,
     /// The last error each database gave, so a lasting one is logged once.
     errors: HashMap<PathBuf, String>,
+    /// The harness sessions Libri runs: its own record holds their turns.
+    pub libri: Option<crate::libri::Sessions>,
 }
 
 #[derive(Default, Debug)]
@@ -164,7 +168,7 @@ impl Ingest {
             .collect::<Result<_, _>>()?;
         let rules = directory_rules(&std::env::var("HIPPO2_DIRECTORY_MEMORIES").unwrap_or_default())
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(format!("HIPPO2_DIRECTORY_MEMORIES: {e}").into()))?;
-        Ok(Ingest { state, files, routes, rules, writers: HashMap::new(), host: store::host(), routed: vec![], moves: vec![], errors: HashMap::new() })
+        Ok(Ingest { state, files, routes, rules, writers: HashMap::new(), host: store::host(), routed: vec![], moves: vec![], errors: HashMap::new(), libri: crate::libri::state().map(|s| crate::libri::Sessions::new(&s)) })
     }
 
     pub fn writer(&mut self, name: &str) -> rusqlite::Result<&mut Writer> {
@@ -181,6 +185,9 @@ impl Ingest {
     /// File one record: note a route or a move it carries, then store it in
     /// its session's memory. Returns whether the message was new.
     pub fn file(&mut self, r: Record) -> rusqlite::Result<bool> {
+        if r.message.harness != "libri" && self.libri.as_ref().is_some_and(|l| l.holds(&r.message.session)) {
+            return Ok(false);
+        }
         let session = r.message.session.clone();
         // A session not yet routed that runs in a routed folder goes to that folder's memory.
         let route = r.route.filter(|n| store::valid_name(n)).or_else(|| {
@@ -248,6 +255,9 @@ impl Ingest {
     }
 
     pub fn pass(&mut self, source: &Source) -> rusqlite::Result<Pass> {
+        if let Some(l) = &mut self.libri {
+            l.refresh();
+        }
         match source {
             Source::Lines(f) => self.pass_lines(f.as_ref()),
             Source::Table(t) => self.pass_table(t.as_ref()),
@@ -287,9 +297,10 @@ impl Ingest {
                         continue;
                     }
                     while line.last() == Some(&b'\n') {
+                        let at = pos;
                         pos += line.len() as u64;
                         records.clear();
-                        format.parse(&path, &session, &line, &mut records);
+                        format.parse(&path, &session, at, &line, &mut records);
                         for mut r in records.drain(..) {
                             if r.directory.is_none() {
                                 r.directory.clone_from(&directory);
@@ -577,6 +588,17 @@ mod store_tests {
         ing.pass(&src).unwrap();
         assert_eq!(rows("main").last().unwrap().1, "back in main");
         assert_eq!(rows("trial").len(), 3);
+
+        // A session Libri keeps for a chat is left out: Libri's own record holds its turns.
+        std::fs::create_dir_all(dir.join("libri/sessions")).unwrap();
+        std::fs::write(dir.join("libri/sessions/main.json"), r#"{"claude":"k1","last":"claude"}"#).unwrap();
+        ing.libri = Some(crate::libri::Sessions::new(&dir.join("libri")));
+        let kept = dir.join("projects/p/k1.jsonl");
+        let k = |uuid: &str| format!(r#"{{"type":"user","uuid":"{uuid}","sessionId":"k1","timestamp":"2026-11-12T13:05:00.000Z","message":{{"content":"a Libri turn"}}}}"#) + "\n";
+        std::fs::write(&kept, k("k-a")).unwrap();
+        let main_now = rows("main").len();
+        assert_eq!(ing.pass(&src).unwrap().messages, 0);
+        assert_eq!(rows("main").len(), main_now);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

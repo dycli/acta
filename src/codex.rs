@@ -54,7 +54,7 @@ impl Format for Codex {
         x["payload"]["cwd"].as_str().map(str::to_owned)
     }
 
-    fn parse(&self, _path: &Path, session: &str, line: &[u8], out: &mut Vec<Record>) {
+    fn parse(&self, _path: &Path, session: &str, _at: u64, line: &[u8], out: &mut Vec<Record>) {
         if !KEPT.is_match(line) {
             return;
         }
@@ -93,7 +93,7 @@ mod tests {
 
     fn parse(line: &str) -> Vec<Record> {
         let mut out = Vec::new();
-        Codex { root: "/c".into() }.parse(Path::new("/c/r.jsonl"), "019f", line.as_bytes(), &mut out);
+        Codex { root: "/c".into() }.parse(Path::new("/c/r.jsonl"), "019f", 0, line.as_bytes(), &mut out);
         out
     }
 

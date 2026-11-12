@@ -3,7 +3,8 @@
 //! file opened read-only: WAL lets readers run beside the daemon's writes, so
 //! no socket protocol is needed. memory_use changes which memory this server
 //! reads; the daemon sees the same call in the session log and files the
-//! session's turns there from then on.
+//! session's turns there from then on. HIPPO2_MEMORY names the memory a
+//! session starts in, for a host that runs harnesses for a named memory.
 
 use crate::search::{Memory, split_args};
 use crate::store;
@@ -15,7 +16,7 @@ This server is the long-term memory: every past conversation kept word for word 
 
 Tools: recall WORDS first (best and latest matches, the user's own messages, matches in tool output, the days the subject came up). Use words the chat itself would use: names, ids, file names. In the query: 'exact phrase' in quotes, // OTHER WORDS for a second search in one call, --on 2026-10-09 for one day, --from X --to Y for a range (dates or message ids), --kind user for only the user's messages, --new or --old for strong matches newest or oldest first. open IDS shows messages whole with the message before and the three after; several in one call. around ID, timeline WORDS, day DATE, grep REGEX.
 
-Memories: this session files to memory 'main' and reads from it until memory_use(name) is called; after that both its new turns and its reads use that memory. Call memory_use when the user names the memory to work in (for example tutor or jobs), and again whenever they switch. If turns went to the wrong memory, memory_move(from_id, to_id, memory) refiles them.
+Memories: this session files to memory '{memory}' and reads from it until memory_use(name) is called; after that both its new turns and its reads use that memory. Call memory_use when the user names the memory to work in (for example tutor or jobs), and again whenever they switch. If turns went to the wrong memory, memory_move(from_id, to_id, memory) refiles them.
 
 How to answer from memory:
 1. If the recent thread holds the answer whole, answer with no tool call.
@@ -125,8 +126,16 @@ fn resumed_memory() -> Option<String> {
     c.query_row("select memory from assignments where session=? order by date desc, rowid desc limit 1", [session], |r| r.get(0)).ok()
 }
 
+/// The memory a host that runs the harness names for it (HIPPO2_MEMORY: Libri
+/// sets it for a named memory's chat and workers), else the one a resumed
+/// session last switched to, else main.
+fn starting_memory() -> String {
+    let named = std::env::var("HIPPO2_MEMORY").ok().map(|m| m.trim().to_lowercase()).filter(|m| store::valid_name(m));
+    named.or_else(resumed_memory).unwrap_or_else(|| crate::ingest::DEFAULT_MEMORY.to_owned())
+}
+
 pub fn serve() -> std::io::Result<()> {
-    let mut memory = resumed_memory().unwrap_or_else(|| crate::ingest::DEFAULT_MEMORY.to_owned());
+    let mut memory = starting_memory();
     let stdin = std::io::stdin().lock();
     let mut out = std::io::stdout().lock();
     for line in stdin.lines() {
@@ -139,7 +148,7 @@ pub fn serve() -> std::io::Result<()> {
                 "protocolVersion": p["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "hippo2", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": RULES}}),
+                "instructions": RULES.replace("{memory}", &memory)}}),
             "ping" => json!({"result": {}}),
             "tools/list" => json!({"result": {"tools": tools()}}),
             "tools/call" => {

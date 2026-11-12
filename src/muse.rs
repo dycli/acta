@@ -39,7 +39,7 @@ impl Format for Muse {
         head_field(path, "workspace_root")
     }
 
-    fn parse(&self, _path: &Path, _session: &str, line: &[u8], out: &mut Vec<Record>) {
+    fn parse(&self, _path: &Path, _session: &str, _at: u64, line: &[u8], out: &mut Vec<Record>) {
         if !KEPT.is_match(line) {
             return;
         }
@@ -86,7 +86,7 @@ mod tests {
 
     fn parse(line: &str) -> Vec<Record> {
         let mut out = Vec::new();
-        Muse { root: "/m".into() }.parse(Path::new("/m/2026/11/11/s/session.jsonl"), "", line.as_bytes(), &mut out);
+        Muse { root: "/m".into() }.parse(Path::new("/m/2026/11/11/s/session.jsonl"), "", 0, line.as_bytes(), &mut out);
         out
     }
 

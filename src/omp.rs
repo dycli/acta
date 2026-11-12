@@ -2,7 +2,8 @@
 //! record per line. Kept: messages of role user, the assistant's text and
 //! tool calls, and tool results. Dropped: thinking, custom messages (notices
 //! omp injects, such as background-job results), model and title changes.
-//! Libri runs omp with --no-session, so these are all sessions run directly.
+//! Libri keeps its omp sessions in its own state folder, so these are all
+//! sessions run directly.
 
 use crate::ingest::{Format, Record, files_at, head_field, home_dir, text_of, tool_record};
 use crate::store::Message;
@@ -36,7 +37,7 @@ impl Format for Omp {
         head_field(path, "cwd")
     }
 
-    fn parse(&self, _path: &Path, session: &str, line: &[u8], out: &mut Vec<Record>) {
+    fn parse(&self, _path: &Path, session: &str, _at: u64, line: &[u8], out: &mut Vec<Record>) {
         let Ok(x) = serde_json::from_slice::<Value>(line) else { return };
         if x["type"] != "message" {
             return;
@@ -77,7 +78,7 @@ mod tests {
 
     fn parse(line: &str) -> Vec<Record> {
         let mut out = Vec::new();
-        Omp { root: "/o".into() }.parse(Path::new("/o/-tmp/x.jsonl"), "01a18d67", line.as_bytes(), &mut out);
+        Omp { root: "/o".into() }.parse(Path::new("/o/-tmp/x.jsonl"), "01a18d67", 0, line.as_bytes(), &mut out);
         out
     }
 
