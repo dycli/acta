@@ -12,6 +12,12 @@ use crate::ingest::{Format, Record, files_at, home_dir, tool_record};
 use crate::store::Message;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+/// Lines that can hold a kept record; most of a session log is bookkeeping
+/// and model input traces not worth parsing.
+static KEPT: LazyLock<regex::bytes::Regex> =
+    LazyLock::new(|| regex::bytes::Regex::new(r#""kind":"(started|assistant_message_committed|assistant_tool_calls_committed|tool_result_batch_committed)""#).unwrap());
 
 pub struct Muse {
     pub root: PathBuf,
@@ -29,6 +35,9 @@ impl Format for Muse {
     }
 
     fn parse(&self, _path: &Path, _session: &str, line: &[u8], out: &mut Vec<Record>) {
+        if !KEPT.is_match(line) {
+            return;
+        }
         let Ok(x) = serde_json::from_slice::<Value>(line) else { return };
         let p = &x["payload"];
         if x["payload_type"] != "runtime.session" || p["kind"] != "run" || x["stream"]["kind"] != "session" {

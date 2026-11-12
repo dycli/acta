@@ -103,7 +103,7 @@ fn backfill(dir: &std::path::Path) -> Result<(), String> {
     let t = Instant::now();
     let r = backfill::run(&mut ing, dir)?;
     println!(
-        "backfill: {} harness records read, {} added, {} sessions already held from live logs, {} duplicates, {} off the record, in {:.2} s",
+        "backfill: {} harness records read, {} added, {} sessions already held from live logs, {} already stored, {} off the record, in {:.2} s",
         r.read,
         r.added,
         r.live_sessions,

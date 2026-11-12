@@ -78,6 +78,8 @@ pub struct Ingest {
     /// Assignment events not yet committed to state.db.
     routed: Vec<[String; 6]>,
     moves: Vec<(String, String, String, Move, String)>,
+    /// The last error each database gave, so a lasting one is logged once.
+    errors: HashMap<PathBuf, String>,
 }
 
 #[derive(Default, Debug)]
@@ -100,6 +102,9 @@ impl Ingest {
         let state = Connection::open(store::home().join("state.db"))?;
         state.busy_timeout(std::time::Duration::from_secs(10))?;
         state.execute_batch(STATE_SCHEMA)?;
+        // As for the memories: in WAL mode a power cut loses at most the last
+        // commits, which the next pass reads again. FULL would fsync once per file.
+        state.execute_batch("pragma synchronous=normal")?;
         let files = state
             .prepare("select path, pos, head from files")?
             .query_map([], |r| Ok((PathBuf::from(r.get::<_, String>(0)?), (r.get::<_, i64>(1)? as u64, r.get(2)?))))?
@@ -108,7 +113,7 @@ impl Ingest {
             .prepare("select session, memory from assignments order by date, rowid")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
-        Ok(Ingest { state, files, routes, writers: HashMap::new(), host: store::host(), routed: vec![], moves: vec![] })
+        Ok(Ingest { state, files, routes, writers: HashMap::new(), host: store::host(), routed: vec![], moves: vec![], errors: HashMap::new() })
     }
 
     pub fn writer(&mut self, name: &str) -> rusqlite::Result<&mut Writer> {
@@ -255,10 +260,17 @@ impl Ingest {
             let cursor = self.files.get(&db).map_or(0, |f| f.0 as i64);
             let mut records = Vec::new();
             let next = match table.read(&db, cursor, &mut records) {
-                Ok(n) => n,
-                // Another program owns the file; a busy or half-written moment passes.
+                Ok(n) => {
+                    self.errors.remove(&db);
+                    n
+                }
+                // Another program owns the file; a busy moment passes, a lasting fault is logged once.
                 Err(e) => {
-                    eprintln!("{}: {e}", db.display());
+                    let e = e.to_string();
+                    if self.errors.get(&db) != Some(&e) {
+                        eprintln!("{}: {e}", db.display());
+                        self.errors.insert(db.clone(), e);
+                    }
                     continue;
                 }
             };

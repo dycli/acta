@@ -12,6 +12,12 @@ use crate::ingest::{Format, Record, files_at, home_dir, line_id, text_of, tool_r
 use crate::store::Message;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+/// Lines that can hold a kept record. Most of a rollout is large bookkeeping
+/// (turn context, developer instructions, token counts) not worth parsing.
+static KEPT: LazyLock<regex::bytes::Regex> =
+    LazyLock::new(|| regex::bytes::Regex::new(r#""user_message"|"role":"assistant"|"function_call|"custom_tool_call"#).unwrap());
 
 pub struct Codex {
     pub root: PathBuf,
@@ -44,6 +50,9 @@ impl Format for Codex {
     }
 
     fn parse(&self, _path: &Path, session: &str, line: &[u8], out: &mut Vec<Record>) {
+        if !KEPT.is_match(line) {
+            return;
+        }
         let Ok(x) = serde_json::from_slice::<Value>(line) else { return };
         let Some(date) = x["timestamp"].as_str().and_then(crate::time::parse) else { return };
         let p = &x["payload"];

@@ -1,50 +1,119 @@
 # hippo2
 
-A memory daemon. It reads harness session logs itself, keeps every message
-word for word in one SQLite file per memory (FTS5, porter, BM25), and serves
-read-only recall tools over MCP. No model is ever called. Design:
+A memory daemon. It reads every harness's session logs itself, keeps every
+message word for word in one SQLite file per memory (FTS5, porter, BM25),
+and serves read-only recall tools over MCP. No model is ever called. Design:
 `~/ark/hippo-climb/SPEC.md`; search and spelling repair are ported from the
 Fable prototype (hippo-climb a7297f8).
 
     hippo2 serve                 file new log lines every second
-    hippo2 mcp                   stdio MCP server: recall, open, around, timeline, day, grep, memory_use
+    hippo2 ingest                one pass, then exit
+    hippo2 backfill DIR          import history only the old hippo store DIR still holds (once)
+    hippo2 mcp                   stdio MCP server: recall, open, around, timeline, day, grep, memory_use, memory_move
     hippo2 [--memory NAME] recall WORDS     the tools from the command line
 
-Claude Code:
+## Harnesses
 
-    {"mcpServers": {"hippo2": {"command": "hippo2", "args": ["mcp"]}}}
+Each reader keeps what the user typed, the assistant's replies, tool calls
+and their output, and drops thinking, injected context (instructions,
+reminders, environment blocks), compaction summaries and subagent sessions.
 
-## Layout
+| Reader | Logs | Notes |
+|---|---|---|
+| `claude-code` (`src/claude.rs`) | `~/.claude/projects/*/*.jsonl` | Claude Code deletes logs after 30 days; see Backfill |
+| `codex` (`src/codex.rs`) | `~/.codex/sessions/Y/M/D/rollout-*.jsonl`, `~/.codex/archived_sessions/` | user text from `user_message` events; sessions with originator `libri` left out |
+| `omp` (`src/omp.rs`) | `~/.omp/agent/sessions/*/*.jsonl` | |
+| `muse` (`src/muse.rs`) | `~/.local/share/muse/sessions/Y/M/D/<id>/session.jsonl` | run events only |
+| `opencode` (`src/opencode.rs`) | `~/.local/share/opencode/opencode.db`, `opencode-stable.db` | SQLite, read-only, past an update-time cursor |
+| `libri` (`src/libri.rs`) | Libri's chat and worker stores, from `/etc/libri/libri.toml` | Libri's own records only; delete with one module and one line in `sources()` |
 
-- `~/.local/share/hippo2/memories/NAME.db`: one memory. Table `m` is
-  append-only; each row's `uid` is `host:harness:session:record`, so stores
-  from several machines can merge with INSERT OR IGNORE.
-- `~/.local/share/hippo2/state.db`: log offsets, and `assignments`, one
-  append-only event per memory_use call.
+Libri's own turns are recorded once: Libri runs Claude Code without session
+persistence, Codex threads as ephemeral, omp with `--no-session`, and
+deletes its OpenCode sessions after each turn, so those harnesses' logs hold
+only sessions run directly. `HIPPO2_OFF=codex,...` turns readers off.
+
+A log file is read from the byte offset reached last time. One that shrank
+or whose first bytes changed was rewritten and is read again from the start;
+the uid check (`host:harness:session:record`) drops what is already stored.
 
 ## Memories
 
 A session files to `main` until the model calls `memory_use(name)`; the
 daemon sees that call in the session log and files the session's turns from
-there on to `name`. The MCP server switches its reads at the same call, and a
-resumed Claude Code session reads its last memory again
+there on to `name`. The MCP server switches its reads at the same call, and
+a resumed Claude Code session reads its last memory again
 (CLAUDE_CODE_SESSION_ID).
 
-## Reads
+`memory_move(from_id, to_id, memory)` refiles a stretch of one session that
+went to the wrong memory. The daemon carries it out when it files the call:
+the messages are copied to the target and listed as moved in the source.
+Message rows are never changed or deleted; readers use the view `m`, which
+leaves moved messages out.
 
-The MCP server opens the memory file read-only for each call. WAL lets
-readers run beside the daemon's single writer, so there is no socket protocol.
+## Times
 
-## Harnesses
+Stored in UTC; shown, and grouped into days (`day`, `--on`, the days line of
+`recall`), in the local zone: `HIPPO2_TZ`, else the system's.
 
-`src/ingest.rs` defines `Format` (list log files, parse one line of a file).
-Readers: Claude Code (`src/claude.rs`) and Libri (`src/libri.rs`).
+## Layout
 
-The Libri reader takes Libri's own chat and worker sessions from the stores of
-Libri's memory service (paths from /etc/libri/libri.toml), skips the records
-that service imported from harness logs, and files a named Libri memory's store
-to the hippo2 memory of the same id. It is isolated so it can be deleted with
-one module and one line in `sources()`; `HIPPO2_OFF=libri` turns it off.
+- `$HIPPO2_HOME/memories/NAME.db`: one memory.
+- `$HIPPO2_HOME/state.db`: log offsets, and the append-only events:
+  `assignments` (memory_use) and `moves` (memory_move).
+
+The MCP server opens memories read-only for each call. WAL lets readers run
+beside the daemon's single writer, so there is no socket protocol, and a
+reader needs only read access to the files.
+
+## Backfill
+
+`hippo2 backfill /srv/storage/hippo` imports, once, the harness records the
+old hippo store holds for sessions whose live logs are gone (on Water:
+Claude Code Jul 14 to Oct 12, Muse Oct 12 to Nov 4, seven Codex sessions).
+A session hippo2 holds from a live log is left alone; rows are deduplicated
+by uid and by (session, second, kind, text), so a rerun adds nothing.
+Sessions in the store's `offrecord.jsonl` are never imported.
+
+## Install
+
+NixOS, from this flake:
+
+    imports = [ hippo2.nixosModules.default ];
+    services.hippo2 = {
+      enable = true;
+      user = "bridge";          # whose harness logs are read; the service runs as this account
+      readers = [ "bridge" ];   # accounts that run `hippo2 mcp`
+    };
+
+This runs `hippo2 serve` as `user`, with the memories in `/var/lib/hippo2`
+(owner `user`, group `hippo2`, folder 0750, files 0640), the home mounted
+read-only and only `/var/lib/hippo2` writable. The `hippo2` on the system
+path finds those memories with no setting.
+
+Access it needs, and why it runs as the logs' owner rather than as its own
+account in a shared group: Claude Code writes its logs 0600 and OpenCode
+its database 0600, so only their owner can read them. It also reads Codex,
+omp and Muse logs under the same home, and Libri's stores
+(`/srv/storage/hippo` and Libri's state folder) where `/etc/libri/libri.toml`
+names them. Accounts in `readers` join the group `hippo2` and get read
+access to the memories, which is all `hippo2 mcp` needs.
+
+MCP configuration, per harness:
+
+- Claude Code: `claude mcp add --scope user hippo2 -- hippo2 mcp`
+- Codex, in `~/.codex/config.toml`:
+
+      [mcp_servers.hippo2]
+      command = "hippo2"
+      args = ["mcp"]
+
+- omp, in a project's `.omp/mcp.json`:
+
+      {"mcpServers": {"hippo2": {"command": "hippo2", "args": ["mcp"]}}}
+
+Elsewhere: `nix build` (or `cargo build --release`), run `hippo2 serve` as
+the account that owns the logs, and point `HIPPO2_HOME` at the same folder
+for `hippo2 mcp`.
 
 ## Evaluation
 

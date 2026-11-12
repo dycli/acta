@@ -47,6 +47,20 @@ fn tool(id: &str, n: usize, session: &str, created: i64, name: &str, state: &Val
     call.into_iter().chain(result).collect()
 }
 
+/// Read-only. A WAL database whose owner has closed it has no -shm file,
+/// and the service may not create one (its home is mounted read-only), so
+/// with no -wal present it is opened as immutable: nothing is writing it.
+fn open(db: &Path) -> rusqlite::Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
+    let uri = |q: &str| format!("file:{}?{q}", db.display());
+    let c = Connection::open_with_flags(uri("mode=ro"), flags)?;
+    match c.query_row("select count(*) from sqlite_master", [], |_| Ok(())) {
+        Err(_) if !Path::new(&format!("{}-wal", db.display())).exists() => Connection::open_with_flags(uri("immutable=1"), flags),
+        Err(e) => Err(e),
+        Ok(()) => Ok(c),
+    }
+}
+
 fn has_table(c: &Connection, name: &str) -> rusqlite::Result<bool> {
     c.query_row("select count(*) from sqlite_master where type='table' and name=?", [name], |r| r.get::<_, i64>(0)).map(|n| n > 0)
 }
@@ -57,10 +71,11 @@ impl Table for OpenCode {
     }
 
     fn read(&self, db: &Path, cursor: i64, out: &mut Vec<Record>) -> rusqlite::Result<i64> {
-        let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        let c = open(db)?;
         c.busy_timeout(std::time::Duration::from_secs(5))?;
         let settled = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64) - SETTLE_MS;
-        if has_table(&c, "session_message")? {
+        // The earlier release also has a session_message table; session_v2 marks the current one.
+        if has_table(&c, "session_v2")? {
             read_current(&c, cursor, settled, out)
         } else if has_table(&c, "message")? {
             read_stable(&c, cursor, settled, out)
