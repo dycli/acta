@@ -28,7 +28,7 @@ How to answer from memory:
 
 fn tools() -> Value {
     let s = |props: Value, req: &[&str]| json!({"type": "object", "properties": props, "required": req});
-    json!([
+    let mut list = json!([
         {"name": "recall", "description": "Search the whole conversation history. First move for anything not in the recent thread.",
          "inputSchema": s(json!({"query": {"type": "string", "description": "Words, 'exact phrases', options (--on DATE, --from X --to Y, --kind user, --new, --old), // for a second search"}}), &["query"])},
         {"name": "open", "description": "Messages whole, each with the message before and the three after.",
@@ -45,7 +45,14 @@ fn tools() -> Value {
          "inputSchema": s(json!({"name": {"type": "string", "description": "lower-case letters, digits, dashes"}}), &["name"])},
         {"name": "memory_move", "description": "Refile messages of one session that went to the wrong memory: from_id through to_id (ids as recall and open show them, in the memory this session reads) move to the named memory. The move is recorded as an event; nothing is deleted.",
          "inputSchema": s(json!({"from_id": {"type": "integer"}, "to_id": {"type": "integer"}, "memory": {"type": "string", "description": "the memory to move them to"}}), &["from_id", "to_id", "memory"])}
-    ])
+    ]);
+    // A host that asks before tools with effects (Codex's "writes" mode) lets
+    // the reads through; memory_use and memory_move refile, never delete.
+    for t in list.as_array_mut().into_iter().flatten() {
+        let refiles = t["name"].as_str().is_some_and(|n| n.starts_with("memory_"));
+        t["annotations"] = json!({"readOnlyHint": !refiles, "destructiveHint": false, "openWorldHint": false});
+    }
+    list
 }
 
 pub fn call(memory: &mut String, name: &str, a: &Value) -> Result<String, String> {
