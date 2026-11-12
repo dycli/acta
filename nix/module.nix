@@ -21,12 +21,15 @@ self:
 }:
 let
   cfg = config.services.hippo2;
-  # `hippo2` on the path finds the service's memories with no setting.
+  # `hippo2` on the path finds the service's memories, and shows times in its
+  # zone, with no setting: so does a program that runs it by store path.
   wrapped = pkgs.symlinkJoin {
     name = "hippo2-${cfg.package.version}";
     paths = [ cfg.package ];
     nativeBuildInputs = [ pkgs.makeWrapper ];
-    postBuild = "wrapProgram $out/bin/hippo2 --set-default HIPPO2_HOME ${cfg.dataDir}";
+    postBuild =
+      "wrapProgram $out/bin/hippo2 --set-default HIPPO2_HOME ${cfg.dataDir}"
+      + lib.optionalString (cfg.timeZone != null) " --set-default HIPPO2_TZ ${cfg.timeZone}";
     inherit (cfg.package) meta;
   };
 in
@@ -37,6 +40,13 @@ in
       type = lib.types.package;
       default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
       defaultText = lib.literalExpression "hippo2.packages.\${system}.default";
+    };
+    finalPackage = lib.mkOption {
+      type = lib.types.package;
+      readOnly = true;
+      default = wrapped;
+      defaultText = lib.literalExpression "package, wrapped to find dataDir";
+      description = "The program as installed: for a host that runs `hippo2 mcp` by store path, such as Libri's memory.command.";
     };
     user = lib.mkOption {
       type = lib.types.str;
