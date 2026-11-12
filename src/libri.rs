@@ -189,7 +189,8 @@ impl Sessions {
             let Ok(Value::Object(map)) = std::fs::read(&p).map_err(|_| ()).and_then(|b| serde_json::from_slice(&b).map_err(|_| ())) else {
                 continue;
             };
-            // Every harness's id; `last` and the `<harness>.made` notes name no session.
+            // Every harness's id, `<harness>.next` (named before the CLI starts) too;
+            // `last` and the `<harness>.made` notes name no session.
             for (k, v) in map {
                 if k != "last" && !k.ends_with(".made")
                     && let Some(id) = v.as_str().filter(|id| !id.is_empty())
@@ -279,9 +280,10 @@ mod tests {
         let dir = std::env::current_dir().unwrap().join("target/test-libri-sessions");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sessions")).unwrap();
-        std::fs::write(dir.join("sessions/main.json"), r#"{"claude":"c-1","codex":"x-1","opencode.made":"m","last":"claude"}"#).unwrap();
+        std::fs::write(dir.join("sessions/main.json"), r#"{"claude":"c-1","claude.next":"n-1","codex":"x-1","opencode.made":"m","last":"claude"}"#).unwrap();
         let mut s = Sessions::new(&dir);
-        assert!(s.holds("c-1") && s.holds("x-1"));
+        // A session Libri names before the CLI starts (`claude.next`) is Libri's too.
+        assert!(s.holds("c-1") && s.holds("n-1") && s.holds("x-1"));
         assert!(!s.holds("m") && !s.holds("claude") && !s.holds("c-2"));
         // Libri writes a record by renaming a new file over it.
         std::fs::write(dir.join("sessions/worker-ada.tmp"), r#"{"claude":"c-2","last":"claude"}"#).unwrap();
