@@ -8,7 +8,7 @@
 //! blocks and reminders Muse injects, model and task bookkeeping. Subagent
 //! sessions (<session>/subagent/) are not read.
 
-use crate::ingest::{Format, Record, files_at, home_dir, tool_record};
+use crate::ingest::{Format, Record, files_at, head_field, home_dir, tool_record};
 use crate::store::Message;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -32,6 +32,11 @@ impl Muse {
 impl Format for Muse {
     fn files(&self) -> Vec<PathBuf> {
         files_at(&self.root, 4, &|p| p.file_name().is_some_and(|n| n == "session.jsonl"))
+    }
+
+    /// The session metadata record near the start names the workspace.
+    fn directory(&self, path: &Path, _first: &[u8]) -> Option<String> {
+        head_field(path, "workspace_root")
     }
 
     fn parse(&self, _path: &Path, _session: &str, line: &[u8], out: &mut Vec<Record>) {
@@ -101,6 +106,17 @@ mod tests {
         let calls = parse(&run(r#"{"kind":"assistant_tool_calls_committed","tool_calls":[{"args":"{\"command\":\"ls\"}","call_id":"c1","name":"bash"},{"args":"{\"name\":\"jobs\"}","call_id":"c2","name":"hippo2__memory_use"}]}"#));
         assert_eq!((calls[0].message.text.as_str(), calls[1].route.as_deref()), (r#"bash {"command":"ls"}"#, Some("jobs")));
         assert_eq!(parse(&run(r#"{"kind":"tool_result_batch_committed","results":[{"text":"a.txt"}]}"#))[0].message.kind, "result");
+    }
+
+    #[test]
+    fn names_the_workspace_from_the_session_metadata() {
+        let dir = std::env::temp_dir().join(format!("hippo2-test-muse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("session.jsonl");
+        let meta = r#"{"schema_version":1,"id":"01a1cbf2-2763","stream":{"kind":"session","id":"01a1cbf2-2632"},"sequence":3,"payload_type":"runtime.session.metadata","payload":{"kind":"metadata","record":{"model_id":"muse-wonder-full-1.0","workspace_root":"/home/bridge/ark/hippo-climb/r2/cwd"}}}"#;
+        std::fs::write(&f, format!("{{\"schema_version\":1}}\n{meta}\n")).unwrap();
+        assert_eq!(Muse { root: dir.clone() }.directory(&f, b"").as_deref(), Some("/home/bridge/ark/hippo-climb/r2/cwd"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

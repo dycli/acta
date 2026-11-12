@@ -30,6 +30,7 @@ environment: HIPPO2_HOME (default ~/.local/share/hippo2); HIPPO2_TZ (days and ti
              log locations HIPPO2_CLAUDE_PROJECTS (~/.claude/projects), HIPPO2_CODEX_HOME (~/.codex),
              HIPPO2_OMP_SESSIONS (~/.omp/agent/sessions), HIPPO2_OPENCODE_DATA (~/.local/share/opencode),
              HIPPO2_MUSE_SESSIONS (~/.local/share/muse/sessions), HIPPO2_LIBRI_CONFIG (/etc/libri/libri.toml);
+             HIPPO2_DIRECTORY_MEMORIES=FOLDER=MEMORY,... files sessions run in a folder (or below it) to that memory;
              HIPPO2_OFF=NAME,... turns off readers (claude-code, codex, omp, opencode, muse, libri) or spelling repair (spell)";
 
 fn main() {

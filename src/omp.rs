@@ -4,7 +4,7 @@
 //! omp injects, such as background-job results), model and title changes.
 //! Libri runs omp with --no-session, so these are all sessions run directly.
 
-use crate::ingest::{Format, Record, files_at, home_dir, text_of, tool_record};
+use crate::ingest::{Format, Record, files_at, head_field, home_dir, text_of, tool_record};
 use crate::store::Message;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -29,6 +29,11 @@ impl Format for Omp {
     fn begin(&self, path: &Path, _first: &[u8]) -> Option<String> {
         let stem = path.file_stem()?.to_str()?;
         Some(stem.split_once('_').map_or(stem, |(_, id)| id).to_owned())
+    }
+
+    /// The session header, after the title record, names the folder.
+    fn directory(&self, path: &Path, _first: &[u8]) -> Option<String> {
+        head_field(path, "cwd")
     }
 
     fn parse(&self, _path: &Path, session: &str, line: &[u8], out: &mut Vec<Record>) {

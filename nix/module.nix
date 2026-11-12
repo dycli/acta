@@ -63,6 +63,19 @@ in
       example = "America/New_York";
       description = "The zone days are grouped and times shown in; null for the system's.";
     };
+    directoryMemories = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = { };
+      example = {
+        "/home/me/ark/evaluations" = "trial";
+        "/tmp" = "trial";
+      };
+      description = ''
+        Folders whose sessions file to a memory of their own instead of main,
+        from their first message, folders below them included (the deepest
+        listed folder wins). memory_use still switches such a session.
+      '';
+    };
     disabledReaders = lib.mkOption {
       type = lib.types.listOf (
         lib.types.enum [
@@ -99,6 +112,9 @@ in
       environment = {
         HIPPO2_HOME = cfg.dataDir;
         HIPPO2_OFF = lib.concatStringsSep "," cfg.disabledReaders;
+        HIPPO2_DIRECTORY_MEMORIES = lib.concatStringsSep "," (
+          lib.mapAttrsToList (dir: memory: "${dir}=${memory}") cfg.directoryMemories
+        );
       }
       // lib.optionalAttrs (cfg.timeZone != null) { HIPPO2_TZ = cfg.timeZone; };
       serviceConfig = {

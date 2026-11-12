@@ -87,7 +87,7 @@ impl Table for OpenCode {
 
 fn read_current(c: &Connection, cursor: i64, settled: i64, out: &mut Vec<Record>) -> rusqlite::Result<i64> {
     let mut st = c.prepare(
-        "select m.id, m.session_id, m.type, m.time_created, m.time_updated, m.data from session_message m join session_v2 s on s.id=m.session_id
+        "select m.id, m.session_id, m.type, m.time_created, m.time_updated, m.data, s.directory from session_message m join session_v2 s on s.id=m.session_id
          where s.parent_id is null and m.time_updated>? and m.time_updated<=? order by m.time_updated",
     )?;
     let mut next = cursor;
@@ -96,6 +96,8 @@ fn read_current(c: &Connection, cursor: i64, settled: i64, out: &mut Vec<Record>
         let (id, session, kind, created, updated, data): (String, String, String, i64, i64, String) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?);
         next = next.max(updated);
         let Ok(x) = serde_json::from_str::<Value>(&data) else { continue };
+        let start = out.len();
+        let directory: Option<String> = r.get(6)?;
         match kind.as_str() {
             "user" => out.extend(message(&id, 0, &session, "user", created, x["text"].as_str().unwrap_or("").to_owned()).map(Record::new)),
             "assistant" if x["time"]["completed"].is_number() => {
@@ -109,13 +111,14 @@ fn read_current(c: &Connection, cursor: i64, settled: i64, out: &mut Vec<Record>
             }
             _ => {}
         }
+        out[start..].iter_mut().for_each(|r| r.directory.clone_from(&directory));
     }
     Ok(next)
 }
 
 fn read_stable(c: &Connection, cursor: i64, settled: i64, out: &mut Vec<Record>) -> rusqlite::Result<i64> {
     let mut st = c.prepare(
-        "select m.id, m.session_id, m.time_created, m.time_updated, m.data from message m join session s on s.id=m.session_id
+        "select m.id, m.session_id, m.time_created, m.time_updated, m.data, s.directory from message m join session s on s.id=m.session_id
          where s.parent_id is null and m.time_updated>? and m.time_updated<=? order by m.time_updated",
     )?;
     let mut parts = c.prepare("select data from part where message_id=? order by id")?;
@@ -123,6 +126,8 @@ fn read_stable(c: &Connection, cursor: i64, settled: i64, out: &mut Vec<Record>)
     let mut q = st.query(params![cursor, settled])?;
     while let Some(r) = q.next()? {
         let (id, session, created, updated, data): (String, String, i64, i64, String) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+        let directory: Option<String> = r.get(5)?;
+        let start = out.len();
         next = next.max(updated);
         let Ok(x) = serde_json::from_str::<Value>(&data) else { continue };
         let role = x["role"].as_str().unwrap_or("");
@@ -139,6 +144,7 @@ fn read_stable(c: &Connection, cursor: i64, settled: i64, out: &mut Vec<Record>)
                 _ => {}
             }
         }
+        out[start..].iter_mut().for_each(|r| r.directory.clone_from(&directory));
     }
     Ok(next)
 }
@@ -164,9 +170,9 @@ mod tests {
         let d = scratch("current");
         let c = Connection::open(d.join("opencode.db")).unwrap();
         c.execute_batch(
-            r#"create table session_v2(id text primary key, parent_id text);
+            r#"create table session_v2(id text primary key, parent_id text, directory text);
             create table session_message(id text primary key, session_id text, type text, seq integer, time_created integer, time_updated integer, data text);
-            insert into session_v2 values('ses_a', null), ('ses_sub', 'ses_a');
+            insert into session_v2 values('ses_a', null, '/home/max/ark/monix'), ('ses_sub', 'ses_a', '/home/max/ark/monix');
             insert into session_message values
               ('msg_1','ses_a','user',1,1792800465995,1792800465995,'{"time":{"created":1792800465995},"text":"what is on fire","files":[]}'),
               ('msg_2','ses_a','system',2,1792800466000,1792800466000,'{"text":"The Code Mode tool catalog has changed."}'),
@@ -179,6 +185,7 @@ mod tests {
         let next = OpenCode { root: d.clone() }.read(&d.join("opencode.db"), 0, &mut out).unwrap();
         assert_eq!(kinds(&out), [("user", "what is on fire"), ("tool", r#"shell {"command":"uptime"}"#), ("result", "up 3 days\n"), ("talk", "Fire is up.")]);
         assert_eq!((out[0].message.date.as_str(), out[0].message.session.as_str()), ("2026-10-24T00:07:45", "ses_a"));
+        assert!(out.iter().all(|r| r.directory.as_deref() == Some("/home/max/ark/monix")));
         assert_eq!(next, 1792800471000);
         // The streaming reply is read once it completes, past the cursor.
         c.execute(r#"update session_message set time_updated=1792800480000, data='{"time":{"created":1792800470000,"completed":1792800480000},"content":[{"type":"text","text":"done now"}]}' where id='msg_4'"#, []).unwrap();
@@ -193,10 +200,10 @@ mod tests {
         let d = scratch("stable");
         let c = Connection::open(d.join("opencode-stable.db")).unwrap();
         c.execute_batch(
-            r##"create table session(id text primary key, parent_id text);
+            r##"create table session(id text primary key, parent_id text, directory text);
             create table message(id text primary key, session_id text, time_created integer, time_updated integer, data text);
             create table part(id text primary key, message_id text, session_id text, time_created integer, time_updated integer, data text);
-            insert into session values('ses_a', null);
+            insert into session values('ses_a', null, '/home/max');
             insert into message values
               ('msg_1','ses_a',1784238185968,1784238185968,'{"role":"user","time":{"created":1784238185968}}'),
               ('msg_2','ses_a',1784238190000,1784238199000,'{"role":"assistant","time":{"created":1784238190000,"completed":1784238199000}}'),
@@ -213,6 +220,7 @@ mod tests {
         let mut out = vec![];
         OpenCode { root: d.clone() }.read(&d.join("opencode-stable.db"), 0, &mut out).unwrap();
         assert_eq!(kinds(&out), [("user", "Launch the ship "), ("tool", r#"read {"filePath":"HANDOFF.md"}"#), ("result", "# Shift handoff"), ("talk", "Launched.")]);
+        assert!(out.iter().all(|r| r.directory.as_deref() == Some("/home/max")));
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

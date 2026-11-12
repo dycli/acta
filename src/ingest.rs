@@ -5,7 +5,11 @@
 //! SQLite is read past a cursor it chooses (OpenCode: the last update time).
 //!
 //! Every message files to the memory its session is routed to: main until the
-//! session calls memory_use. Offsets, cursors and memory assignments live in
+//! session calls memory_use, or, for a session run in a folder the host routes
+//! to a memory (HIPPO2_DIRECTORY_MEMORIES), that memory from its first message.
+//! A route is an assignment event like memory_use's, so a later memory_use
+//! still switches the session, and a rescan files nothing back into main.
+//! Offsets, cursors and memory assignments live in
 //! state.db, committed after the memories, so a crash re-reads a few lines and
 //! the uid check drops the repeats. Assignments and moves are append-only
 //! events; a session's memory is its latest assignment.
@@ -23,11 +27,13 @@ pub struct Record {
     pub route: Option<String>,
     /// Set when this record is the session's call to memory_move.
     pub moving: Option<Move>,
+    /// The folder the session runs in, when its log says so.
+    pub directory: Option<String>,
 }
 
 impl Record {
     pub fn new(message: Message) -> Record {
-        Record { message, route: None, moving: None }
+        Record { message, route: None, moving: None, directory: None }
     }
 }
 
@@ -49,6 +55,11 @@ pub trait Format {
     fn begin(&self, _path: &Path, _first: &[u8]) -> Option<String> {
         Some(String::new())
     }
+    /// The folder a file's session runs in, when the file names it once near
+    /// its start rather than on each record.
+    fn directory(&self, _path: &Path, _first: &[u8]) -> Option<String> {
+        None
+    }
     fn parse(&self, path: &Path, session: &str, line: &[u8], out: &mut Vec<Record>);
 }
 
@@ -66,6 +77,42 @@ pub enum Source {
 
 pub const DEFAULT_MEMORY: &str = "main";
 
+/// Folders whose sessions file to a memory of their own, from
+/// HIPPO2_DIRECTORY_MEMORIES: "FOLDER=MEMORY,...". A session in a folder below
+/// one listed goes there too; the deepest listed folder wins.
+pub fn directory_rules(spec: &str) -> Result<Vec<(PathBuf, String)>, String> {
+    let mut out = Vec::new();
+    for entry in spec.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        let (dir, memory) = entry.rsplit_once('=').ok_or_else(|| format!("{entry}: expected FOLDER=MEMORY"))?;
+        let dir = Path::new(dir.trim());
+        let memory = memory.trim();
+        if !dir.is_absolute() || !store::valid_name(memory) {
+            return Err(format!("{entry}: the folder must be absolute and the memory a name of lower-case letters, digits and dashes"));
+        }
+        out.push((dir.to_path_buf(), memory.to_owned()));
+    }
+    Ok(out)
+}
+
+/// The memory the rules route a session in `dir` to, if any.
+pub fn memory_for_directory<'a>(rules: &'a [(PathBuf, String)], dir: &str) -> Option<&'a str> {
+    let dir = Path::new(dir);
+    rules.iter().filter(|(d, _)| dir.starts_with(d)).max_by_key(|(d, _)| d.components().count()).map(|(_, m)| m.as_str())
+}
+
+/// A `"key":"value"` string field in the first 64 KB of a file: for logs
+/// that name the session's folder in a header record near the start.
+pub fn head_field(path: &Path, key: &str) -> Option<String> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    std::fs::File::open(path).ok()?.take(1 << 16).read_to_end(&mut head).ok()?;
+    let pat = format!("\"{key}\":\"");
+    let at = head.windows(pat.len()).position(|w| w == pat.as_bytes())? + pat.len() - 1;
+    // The value is a JSON string: read it as one, escapes and all.
+    let mut de = serde_json::Deserializer::from_slice(&head[at..]).into_iter::<String>();
+    de.next()?.ok()
+}
+
 /// The first bytes of a file kept to notice a rewrite.
 const HEAD: usize = 512;
 
@@ -73,6 +120,8 @@ pub struct Ingest {
     state: Connection,
     files: HashMap<PathBuf, (u64, Vec<u8>)>,
     routes: HashMap<String, String>,
+    /// Folders routed to memories (directory_rules).
+    pub rules: Vec<(PathBuf, String)>,
     writers: HashMap<String, Writer>,
     host: String,
     /// Assignment events not yet committed to state.db.
@@ -113,7 +162,9 @@ impl Ingest {
             .prepare("select session, memory from assignments order by date, rowid")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
-        Ok(Ingest { state, files, routes, writers: HashMap::new(), host: store::host(), routed: vec![], moves: vec![], errors: HashMap::new() })
+        let rules = directory_rules(&std::env::var("HIPPO2_DIRECTORY_MEMORIES").unwrap_or_default())
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(format!("HIPPO2_DIRECTORY_MEMORIES: {e}").into()))?;
+        Ok(Ingest { state, files, routes, rules, writers: HashMap::new(), host: store::host(), routed: vec![], moves: vec![], errors: HashMap::new() })
     }
 
     pub fn writer(&mut self, name: &str) -> rusqlite::Result<&mut Writer> {
@@ -131,8 +182,15 @@ impl Ingest {
     /// its session's memory. Returns whether the message was new.
     pub fn file(&mut self, r: Record) -> rusqlite::Result<bool> {
         let session = r.message.session.clone();
+        // A session not yet routed that runs in a routed folder goes to that folder's memory.
+        let route = r.route.filter(|n| store::valid_name(n)).or_else(|| {
+            if self.routes.contains_key(&session) {
+                return None;
+            }
+            memory_for_directory(&self.rules, r.directory.as_deref()?).map(str::to_owned)
+        });
         // An assignment is recorded only when it changes the session's memory.
-        if let Some(to) = r.route.filter(|n| store::valid_name(n) && self.routes.get(&session) != Some(n)) {
+        if let Some(to) = route.filter(|n| self.routes.get(&session) != Some(n)) {
             self.routes.insert(session.clone(), to.clone());
             let m = &r.message;
             self.routed.push([store::global_uid(&self.host, m), self.host.clone(), m.harness.to_owned(), session.clone(), to, m.date.clone()]);
@@ -221,6 +279,7 @@ impl Ingest {
             match format.begin(&path, &first) {
                 None => pos = size, // left out: remember the size so it is not looked at again until it grows
                 Some(session) => {
+                    let directory = format.directory(&path, &first);
                     let mut line = Vec::new();
                     if pos == 0 {
                         line = std::mem::take(&mut first);
@@ -231,7 +290,10 @@ impl Ingest {
                         pos += line.len() as u64;
                         records.clear();
                         format.parse(&path, &session, &line, &mut records);
-                        for r in records.drain(..) {
+                        for mut r in records.drain(..) {
+                            if r.directory.is_none() {
+                                r.directory.clone_from(&directory);
+                            }
                             if self.file(r)? {
                                 done.messages += 1;
                             }
@@ -323,7 +385,7 @@ pub fn tool_effect(name: &str, args: &serde_json::Value) -> (Option<String>, Opt
 /// A tool call as a record: "name {arguments}", with what it means to hippo2.
 pub fn tool_record(message: Message, name: &str, args: &serde_json::Value) -> Record {
     let (route, moving) = tool_effect(name, args);
-    Record { message, route, moving }
+    Record { message, route, moving, directory: None }
 }
 
 #[cfg(test)]
@@ -339,6 +401,34 @@ mod tests {
         assert_eq!(tool_effect("xmemory_use", &json!({"name": "x"})).0, None);
         let mv = tool_effect("memory_move", &json!({"from_id": 4, "to_id": 9, "memory": "tutor"})).1;
         assert_eq!(mv, Some(Move { from_id: 4, to_id: 9, to: "tutor".into() }));
+    }
+
+    #[test]
+    fn routes_folders_by_the_deepest_listed_parent() {
+        let rules = directory_rules(" /home/b/ark/hippo-climb=trial, /tmp=trial ,/home/b/ark/hippo-climb/keep=main").unwrap();
+        assert_eq!(memory_for_directory(&rules, "/home/b/ark/hippo-climb"), Some("trial"));
+        assert_eq!(memory_for_directory(&rules, "/home/b/ark/hippo-climb/r2/opus/tmp"), Some("trial"));
+        assert_eq!(memory_for_directory(&rules, "/tmp/musetest"), Some("trial"));
+        assert_eq!(memory_for_directory(&rules, "/home/b/ark/hippo-climb/keep/x"), Some("main"));
+        // Whole folder names only.
+        assert_eq!(memory_for_directory(&rules, "/tmpfiles"), None);
+        assert_eq!(memory_for_directory(&rules, "/home/b/ark/hippo-climb2"), None);
+        assert_eq!(memory_for_directory(&rules, "/home/b/ark/hippo2"), None);
+        assert!(directory_rules("").unwrap().is_empty());
+        assert!(directory_rules("tmp=trial").is_err());
+        assert!(directory_rules("/tmp=Trial").is_err());
+        assert!(directory_rules("/tmp").is_err());
+    }
+
+    #[test]
+    fn reads_a_header_field_near_the_start_of_a_file() {
+        let dir = std::env::temp_dir().join(format!("hippo2-test-head-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("s.jsonl");
+        std::fs::write(&f, "{\"type\":\"title\",\"title\":\"says \\\"cwd\\\":\\\"/no\\\"\"}\n{\"type\":\"session\",\"cwd\":\"/home/b/a \\\"q\\\"\"}\n").unwrap();
+        assert_eq!(head_field(&f, "cwd").as_deref(), Some("/home/b/a \"q\""));
+        assert_eq!(head_field(&f, "workspace_root"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
@@ -448,6 +538,45 @@ mod store_tests {
         ing.pass(&src).unwrap();
         assert_eq!(rows("main").iter().filter(|r| r.1.starts_with("first")).count(), 2);
         assert!(rows("tutor").iter().all(|r| !r.1.starts_with("first")));
+
+        // A session run in a routed folder files to that folder's memory from its first message.
+        let in_dir = |uuid: &str, kind: &str, cwd: &str, content: &str| {
+            format!(r#"{{"type":"{kind}","uuid":"{uuid}","sessionId":"g1","cwd":"{cwd}","timestamp":"2026-11-11T16:38:00.000Z","message":{{"content":{content}}}}}"#) + "\n"
+        };
+        ing.rules = directory_rules("/home/b/ark/hippo-climb=trial,/tmp=trial").unwrap();
+        let main_before = rows("main").len();
+        let grader = dir.join("projects/-tmp/g1.jsonl");
+        std::fs::create_dir_all(grader.parent().unwrap()).unwrap();
+        let mut g = in_dir("g1", "user", "/tmp", r#""You grade answers from an AI assistant's memory test.""#)
+            + &in_dir("g2", "assistant", "/tmp", r#"[{"type":"text","text":"{\"score\": 0.5}"}]"#);
+        std::fs::write(&grader, &g).unwrap();
+        assert_eq!(ing.pass(&src).unwrap().messages, 2);
+        assert_eq!(rows("trial").len(), 2);
+        assert_eq!(rows("main").len(), main_before);
+        // Its assignment is kept: reopened with no folder rules, and the log rewritten, it still files to trial.
+        drop(ing);
+        let mut ing = Ingest::open().unwrap();
+        assert!(ing.rules.is_empty());
+        g = in_dir("g0", "user", "/tmp", r#""grade this one too""#) + &g;
+        std::fs::write(&grader, &g).unwrap();
+        assert_eq!(ing.pass(&src).unwrap().messages, 1);
+        assert_eq!((rows("trial").len(), rows("main").len()), (3, main_before));
+        // The backfill finds a routed session's live log in its own memory and leaves it alone.
+        let old2 = dir.join("old2");
+        std::fs::create_dir_all(old2.join("main")).unwrap();
+        std::fs::write(old2.join("main/2026-11-11.jsonl"), rec(9, "g1", "grade this one too")).unwrap();
+        let main_now = rows("main").len();
+        let r = crate::backfill::run(&mut ing, &old2).unwrap();
+        assert_eq!((r.read, r.added, r.live_sessions), (1, 0, 1));
+        assert_eq!(rows("main").len(), main_now);
+        // memory_use still switches the session.
+        ing.rules = directory_rules("/tmp=trial").unwrap();
+        g += &in_dir("g3", "assistant", "/tmp", r#"[{"type":"tool_use","name":"mcp__hippo2__memory_use","input":{"name":"main"}}]"#);
+        g += &in_dir("g4", "user", "/tmp", r#""back in main""#);
+        std::fs::write(&grader, &g).unwrap();
+        ing.pass(&src).unwrap();
+        assert_eq!(rows("main").last().unwrap().1, "back in main");
+        assert_eq!(rows("trial").len(), 3);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -49,6 +49,11 @@ impl Format for Codex {
         p["id"].as_str().map(str::to_owned)
     }
 
+    fn directory(&self, _path: &Path, first: &[u8]) -> Option<String> {
+        let x: Value = serde_json::from_slice(first).ok()?;
+        x["payload"]["cwd"].as_str().map(str::to_owned)
+    }
+
     fn parse(&self, _path: &Path, session: &str, line: &[u8], out: &mut Vec<Record>) {
         if !KEPT.is_match(line) {
             return;
@@ -98,6 +103,7 @@ mod tests {
         let c = Codex { root: "/c".into() };
         let meta = |o: &str, s: &str| format!(r#"{{"timestamp":"2026-07-10T02:16:34.985Z","type":"session_meta","payload":{{"id":"019f49cf","cwd":"/home/max/cockpit","originator":"{o}","source":{s}}}}}"#);
         assert_eq!(c.begin(Path::new("/c/r.jsonl"), meta("codex-tui", "\"cli\"").as_bytes()).as_deref(), Some("019f49cf"));
+        assert_eq!(c.directory(Path::new("/c/r.jsonl"), meta("codex-tui", "\"cli\"").as_bytes()).as_deref(), Some("/home/max/cockpit"));
         assert_eq!(c.begin(Path::new("/c/r.jsonl"), meta("libri", "\"vscode\"").as_bytes()), None);
         assert_eq!(c.begin(Path::new("/c/r.jsonl"), meta("codex_cli_rs", r#"{"subagent":{"other":"guardian"}}"#).as_bytes()), None);
     }

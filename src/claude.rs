@@ -2,7 +2,8 @@
 //! one JSON record per line. Kept: the user's words, the assistant's text,
 //! its tool calls and their results. Dropped: thinking, injected context
 //! (isMeta), model-written compaction summaries, attachments and bookkeeping
-//! records. Subagent logs (<session>/subagents/*.jsonl) are not read yet.
+//! records. Each record names the folder the session runs in (cwd).
+//! Subagent logs (<session>/subagents/*.jsonl) are not read yet.
 
 use crate::ingest::{Format, Record, tool_record};
 use crate::store::Message;
@@ -48,6 +49,7 @@ impl Format for ClaudeCode {
         let (Some(uuid), Some(session), Some(date)) = (x["uuid"].as_str(), x["sessionId"].as_str(), x["timestamp"].as_str().and_then(crate::time::parse)) else {
             return;
         };
+        let start = out.len();
         let message = |n: usize, kind: &'static str, text: String| Message {
             uid: format!("{uuid}:{n}"),
             harness: "claude-code",
@@ -75,6 +77,9 @@ impl Format for ClaudeCode {
                 }
             }
             _ => {}
+        }
+        if let Some(cwd) = x["cwd"].as_str() {
+            out[start..].iter_mut().for_each(|r| r.directory = Some(cwd.to_owned()));
         }
     }
 }

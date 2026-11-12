@@ -12,7 +12,7 @@
 //! Sessions listed in DIR/offrecord.jsonl (the off-record marker Libri used
 //! until 2026-10-09) are never imported.
 
-use crate::ingest::{DEFAULT_MEMORY, Ingest, Record};
+use crate::ingest::{Ingest, Record};
 use crate::store::Message;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -89,10 +89,12 @@ pub fn run(ing: &mut Ingest, dir: &Path) -> Result<Report, String> {
                 rep.off_record += 1;
                 continue;
             }
+            // A session lives in the memory it is routed to (memory_use or its folder), main if none.
+            let memory = ing.memory_of(&m.session);
             let held = match live.get(&key) {
                 Some(&h) => h,
                 None => {
-                    let h = ing.writer(DEFAULT_MEMORY).and_then(|w| w.has_live_session(m.harness, &m.session)).map_err(|e| e.to_string())?;
+                    let h = ing.writer(&memory).and_then(|w| w.has_live_session(m.harness, &m.session)).map_err(|e| e.to_string())?;
                     live.insert(key, h);
                     if h {
                         rep.live_sessions += 1;
@@ -103,7 +105,7 @@ pub fn run(ing: &mut Ingest, dir: &Path) -> Result<Report, String> {
             if held {
                 continue;
             }
-            if ing.writer(DEFAULT_MEMORY).and_then(|w| w.holds(&m)).map_err(|e| e.to_string())? {
+            if ing.writer(&memory).and_then(|w| w.holds(&m)).map_err(|e| e.to_string())? {
                 rep.duplicates += 1;
                 continue;
             }

@@ -44,6 +44,17 @@ there on to `name`. The MCP server switches its reads at the same call, and
 a resumed Claude Code session reads its last memory again
 (CLAUDE_CODE_SESSION_ID).
 
+A host can route folders: sessions run in a listed folder, or any folder
+below it, file to that folder's memory from their first message
+(`HIPPO2_DIRECTORY_MEMORIES=/home/bridge/ark/hippo-climb=trial,/tmp=trial`,
+or the module's `directoryMemories`). Every reader takes the folder from its
+log: Claude Code's `cwd`, Codex's session `cwd`, Muse's `workspace_root`,
+omp's session header and OpenCode's session `directory`. The route is
+recorded as an assignment, like a `memory_use` call, so a rescan files
+nothing back into `main` and a later `memory_use` still switches the
+session. A rule applies to messages filed after it is set; a session already
+in `main` keeps what it has there.
+
 `memory_move(from_id, to_id, memory)` refiles a stretch of one session that
 went to the wrong memory. The daemon carries it out when it files the call:
 the messages are copied to the target and listed as moved in the source.
@@ -83,6 +94,11 @@ NixOS, from this flake:
       enable = true;
       user = "bridge";          # whose harness logs are read; the service runs as this account
       readers = [ "bridge" ];   # accounts that run `hippo2 mcp`
+      # Scripted evaluation runs file apart from the conversation.
+      directoryMemories = {
+        "/home/bridge/ark/hippo-climb" = "trial";
+        "/tmp" = "trial";
+      };
     };
 
 This runs `hippo2 serve` as `user`, with the memories in `/var/lib/hippo2`
