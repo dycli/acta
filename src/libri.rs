@@ -85,7 +85,7 @@ impl Format for Libri {
         if x["src"]["h"].as_str().is_some_and(|h| h != "yeoman") {
             return;
         }
-        let (Some(i), Some(text), Some(date)) = (x["i"].as_i64(), x["text"].as_str(), x["date"].as_str().and_then(utc)) else {
+        let (Some(i), Some(text), Some(date)) = (x["i"].as_i64(), x["text"].as_str(), x["date"].as_str().and_then(crate::time::parse)) else {
             return;
         };
         let kind = match x["kind"].as_str().unwrap_or("") {
@@ -121,45 +121,6 @@ fn setting(text: &str, section: &str, key: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// "2026-11-11T22:50:46-05:00" as UTC, "2026-11-12T03:50:46", the form the
-/// Claude reader stores, so dates from both sort together.
-fn utc(s: &str) -> Option<String> {
-    let num = |a: usize, b: usize| s.get(a..b)?.parse::<i64>().ok();
-    let (y, mo, d, h, mi, se) = (num(0, 4)?, num(5, 7)?, num(8, 10)?, num(11, 13)?, num(14, 16)?, num(17, 19)?);
-    let offset = match s.get(19..)? {
-        "" | "Z" => 0,
-        o => {
-            let sign = if o.starts_with('-') { -1 } else { 1 };
-            sign * (num(20, 22)? * 60 + num(23, 25)?)
-        }
-    };
-    let minutes = days_from_civil(y, mo, d) * 1440 + h * 60 + mi - offset;
-    let (days, m) = (minutes.div_euclid(1440), minutes.rem_euclid(1440));
-    let (y, mo, d) = civil_from_days(days);
-    Some(format!("{y:04}-{mo:02}-{d:02}T{:02}:{:02}:{se:02}", m / 60, m % 60))
-}
-
-// Howard Hinnant's civil-calendar conversions (days since 1970-01-01).
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
-}
-
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
-    let z = z + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (yoe + era * 400 + if m <= 2 { 1 } else { 0 }, m, d)
 }
 
 #[cfg(test)]
@@ -205,13 +166,6 @@ mod tests {
         let line = r#"{"i":1,"kind":"user","chat":"jobs","text":"find roles in Boston","size":20,"date":"2026-11-11T09:00:00-05:00"}"#;
         let r = parse("/v/memories/jobs/hippo/main/2026-11-11.jsonl", line);
         assert_eq!((r[0].message.session.as_str(), r[0].route.as_deref()), ("jobs/jobs", Some("jobs")));
-    }
-
-    #[test]
-    fn converts_dates_to_utc() {
-        assert_eq!(utc("2026-12-31T21:30:00-05:00").as_deref(), Some("2027-01-01T02:30:00"));
-        assert_eq!(utc("2026-03-01T01:00:00+02:00").as_deref(), Some("2026-02-28T23:00:00"));
-        assert_eq!(utc("2026-11-11T22:50:46").as_deref(), Some("2026-11-11T22:50:46"));
     }
 
     #[test]

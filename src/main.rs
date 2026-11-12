@@ -9,6 +9,7 @@ mod mcp;
 mod search;
 mod spell;
 mod store;
+mod time;
 
 use std::time::{Duration, Instant};
 

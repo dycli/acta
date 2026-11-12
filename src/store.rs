@@ -17,6 +17,7 @@ const SCHEMA: &str = "
 pragma journal_mode=wal;
 create table if not exists m(i integer primary key, uid text unique not null, host text not null, harness text not null, session text not null, kind text not null, date text not null, text text not null);
 create index if not exists m_date on m(date);
+create index if not exists m_session on m(session, i);
 create table if not exists p(id integer primary key, mid integer not null, start integer not null, len integer not null);
 create index if not exists p_mid on p(mid);
 create virtual table if not exists f using fts5(text, content='', tokenize='porter unicode61');

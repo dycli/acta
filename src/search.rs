@@ -4,7 +4,7 @@
 
 use crate::store::{CONVERSATION, ceil, floor};
 use regex::Regex;
-use rusqlite::{Connection, params, params_from_iter, types::Value as Sql};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as Sql};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::LazyLock;
@@ -88,7 +88,7 @@ pub fn one_line(t: &str, n: usize) -> String {
 }
 
 fn when(d: &str) -> String {
-    d.get(..16).unwrap_or(d).replace('T', " ")
+    crate::time::local(d)
 }
 
 fn in_list(n: usize) -> String {
@@ -171,42 +171,53 @@ impl Memory<'_> {
         self.c.query_row("select text from m where i=?", [mid], |r| r.get(0))
     }
 
-    /// A date or a message id as a message-id bound.
-    fn bound(&self, x: Option<String>, end: bool) -> R<Option<i64>> {
+    /// A local day or a message id as a bound on stored times: the start of
+    /// the day or message, or (for an end) just past it. Ids are not in time
+    /// order across sessions, so every range is a range of times.
+    fn bound(&self, x: Option<String>, end: bool) -> R<Option<String>> {
         let Some(x) = x else { return Ok(None) };
         if let Ok(n) = x.parse::<i64>() {
-            return Ok(Some(n + end as i64));
+            let d: Option<String> = self.c.query_row("select date from m where i=?", [n], |r| r.get(0)).optional()?;
+            return Ok(d.map(|d| if end { format!("{d}~") } else { d }));
         }
-        Ok(Some(if !end {
-            self.c.query_row("select min(i) from m where date>=?", [&x], |r| r.get::<_, Option<i64>>(0))?.unwrap_or(i64::MAX / 2)
-        } else {
-            // '~' sorts after any time of that day
-            self.c.query_row("select max(i) from m where date<?", [format!("{x}~")], |r| r.get::<_, Option<i64>>(0))?.unwrap_or(-1) + 1
-        }))
+        if let Some((a, b)) = crate::time::day_range(&x) {
+            return Ok(Some(if end { b } else { a }));
+        }
+        // '~' sorts after any time that begins with x
+        Ok(Some(if end { format!("{x}~") } else { x }))
     }
 
-    fn span(&self, a: &mut Vec<String>) -> R<(i64, i64)> {
+    fn span(&self, a: &mut Vec<String>) -> R<(String, String)> {
         let on = take(a, "--on");
         let (mut lo, mut hi) = (self.bound(take(a, "--from"), false)?, self.bound(take(a, "--to"), true)?);
         if on.is_some() {
             lo = self.bound(on.clone(), false)?;
             hi = self.bound(on, true)?;
         }
-        Ok((lo.unwrap_or(0).max(0), hi.unwrap_or(i64::MAX)))
+        Ok((lo.unwrap_or_default(), hi.unwrap_or_else(|| "~".into())))
     }
 
     fn kinds(a: &mut Vec<String>) -> Option<Vec<String>> {
         take(a, "--kind").map(|k| k.split(',').map(str::to_owned).collect())
     }
 
-    /// Days the words name ("October 9", "Oct 9", 2026-10-09) as id ranges, and the other words.
-    fn named_days(&self, words: &[String]) -> R<(Vec<(i64, i64)>, Vec<String>)> {
+    /// Days the words name ("October 9", "Oct 9", 2026-10-09) as time ranges
+    /// that hold messages, and the other words. A day without a year is that
+    /// day in any year the memory spans.
+    fn named_days(&self, words: &[String]) -> R<(Vec<(String, String)>, Vec<String>)> {
         let (mut out, mut keep) = (vec![], vec![]);
         let day = Regex::new(r"^(\d{1,2})(st|nd|rd|th)?$").unwrap();
+        let years: (Option<String>, Option<String>) = self.c.query_row("select min(date), max(date) from m", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let year = |d: Option<String>| d.and_then(|d| d.get(..4)?.parse::<i32>().ok());
+        let (y0, y1) = (year(years.0).unwrap_or(0), year(years.1).unwrap_or(-1));
         let mut ids = |md: String| -> R<()> {
-            let r: (Option<i64>, Option<i64>) = self.c.query_row("select min(i), max(i) from m where substr(date, 6, 5)=?", [md], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            if let (Some(a), Some(b)) = r {
-                out.push((a, b + 1));
+            for y in y0..=y1 {
+                if let Some((a, b)) = crate::time::day_range(&format!("{y:04}-{md}")) {
+                    let any: Option<i64> = self.c.query_row("select 1 from m where date>=? and date<? limit 1", [&a, &b], |r| r.get(0)).optional()?;
+                    if any.is_some() {
+                        out.push((a, b));
+                    }
+                }
             }
             Ok(())
         };
@@ -276,7 +287,7 @@ impl Memory<'_> {
     }
 
     /// Passages worth ranking, and the ranked lists of messages they come from.
-    fn gather(&self, ts: &[Term], days: &[(i64, i64)], lo: i64, hi: i64, kinds: &[String], tool: bool) -> R<(HashMap<i64, Row>, HashMap<&'static str, Vec<i64>>)> {
+    fn gather(&self, ts: &[Term], days: &[(String, String)], lo: &str, hi: &str, kinds: &[String], tool: bool) -> R<(HashMap<i64, Row>, HashMap<&'static str, Vec<i64>>)> {
         let live: Vec<&Term> = ts.iter().filter(|t| t.df > 0).collect();
         let mut rows: HashMap<i64, Row> = HashMap::new();
         let mut lists: HashMap<&'static str, Vec<i64>> = HashMap::new();
@@ -284,13 +295,13 @@ impl Memory<'_> {
             return Ok((rows, lists));
         }
         let base = format!(
-            "select p.id, p.mid, p.start, p.len, m.kind, m.date from f join p on p.id=f.rowid join m on m.i=p.mid where f match ? and p.mid>=? and p.mid<? and m.kind {}in ({}) ",
+            "select p.id, p.mid, p.start, p.len, m.kind, m.date from f join p on p.id=f.rowid join m on m.i=p.mid where f match ? and m.date>=? and m.date<? and m.kind {}in ({}) ",
             if tool { "not " } else { "" },
             in_list(kinds.len())
         );
-        let mut run = |name: &'static str, q: &str, order: &str, n: usize, a: i64, b: i64| -> R<()> {
+        let mut run = |name: &'static str, q: &str, order: &str, n: usize, a: &str, b: &str| -> R<()> {
             let mut st = self.c.prepare_cached(&format!("{base}order by {order} limit {n}"))?;
-            let mut args: Vec<Sql> = vec![Sql::Text(q.to_owned()), Sql::Integer(a), Sql::Integer(b)];
+            let mut args: Vec<Sql> = vec![Sql::Text(q.to_owned()), Sql::Text(a.to_owned()), Sql::Text(b.to_owned())];
             args.extend(kinds.iter().map(|k| Sql::Text(k.clone())));
             let got = lists.entry(name).or_default();
             let mut q = st.query(params_from_iter(args))?;
@@ -311,13 +322,13 @@ impl Memory<'_> {
         if live.len() > 1 {
             run("pool", &both, "bm25(f)", if tool { 30 } else { 60 }, lo, hi)?;
         }
-        run("new", &both, "p.id desc", if tool { 20 } else { 40 }, lo, hi)?;
+        run("new", &both, "m.date desc, p.id desc", if tool { 20 } else { 40 }, lo, hi)?;
         for t in live.iter().filter(|t| t.exact()).take(5) {
             run("exact", &t.fts, "bm25(f)", 8, lo, hi)?;
-            run("exact", &t.fts, "p.id desc", 6, lo, hi)?;
+            run("exact", &t.fts, "m.date desc, p.id desc", 6, lo, hi)?;
         }
-        for &(a, b) in days.iter().take(2) {
-            run("day", &any_word, "bm25(f)", 30, lo.max(a - 150), hi.min(b + 150))?;
+        for (a, b) in days.iter().take(2) {
+            run("day", &any_word, "bm25(f)", 30, lo.max(a.as_str()), hi.min(b.as_str()))?;
         }
         Ok((rows, lists))
     }
@@ -359,7 +370,7 @@ impl Memory<'_> {
 
     /// Reciprocal-rank fusion of the lists: a message several lists rank high
     /// beats one a single list ranks first.
-    fn ranked(&self, ts: &[Term], days: &[(i64, i64)], lo: i64, hi: i64, kinds: &[String], tool: bool, n_pass: i64) -> R<Vec<Hit>> {
+    fn ranked(&self, ts: &[Term], days: &[(String, String)], lo: &str, hi: &str, kinds: &[String], tool: bool, n_pass: i64) -> R<Vec<Hit>> {
         const WEIGHT: [(&str, f64, usize); 5] = [("bm25", 1.3, 40), ("cover", 1.0, 40), ("exact", 1.4, 30), ("day", 1.3, 12), ("new", 1.0, 10)];
         let (rows, mut lists) = self.gather(ts, days, lo, hi, kinds, tool)?;
         let mut hits = self.score(&rows, ts, n_pass)?;
@@ -385,8 +396,12 @@ impl Memory<'_> {
         Ok(format!("{}{}", if a > 0 { "…" } else { "" }, one_line(&t[a..b], n)))
     }
 
+    /// The next n conversation messages of the same session. Within a session
+    /// ids follow the log's order; across sessions they interleave.
     fn next_conversation(&self, after: i64, n: usize) -> R<Vec<(i64, String, String)>> {
-        let mut st = self.c.prepare_cached("select i, kind, text from m where i>? and kind in ('user','talk') order by i limit ?")?;
+        let mut st = self.c.prepare_cached(
+            "select i, kind, text from m where session=(select session from m where i=?1) and i>?1 and kind in ('user','talk') order by i limit ?2",
+        )?;
         st.query_map(params![after, n as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect()
     }
 
@@ -414,7 +429,8 @@ impl Memory<'_> {
         Ok(out)
     }
 
-    fn query(&self, a: &mut Vec<String>, o: &mut String) -> R<(Vec<Term>, Vec<(i64, i64)>, i64, i64, Option<Vec<String>>, i64)> {
+    #[allow(clippy::type_complexity)]
+    fn query(&self, a: &mut Vec<String>, o: &mut String) -> R<(Vec<Term>, Vec<(String, String)>, String, String, Option<Vec<String>>, i64)> {
         let (lo, hi) = self.span(a)?;
         let only = Self::kinds(a);
         let mut notes = vec![];
@@ -458,12 +474,12 @@ impl Memory<'_> {
             return Ok(());
         }
         let conv_kinds: Vec<String> = only.clone().unwrap_or_else(|| CONVERSATION.iter().map(|s| s.to_string()).collect());
-        let conv = self.ranked(&ts, &days, lo, hi, &conv_kinds, false, n_pass)?;
+        let conv = self.ranked(&ts, &days, &lo, &hi, &conv_kinds, false, n_pass)?;
         let all: Vec<String> = CONVERSATION.iter().map(|s| s.to_string()).collect();
-        let tool = if only.is_some() { vec![] } else { self.ranked(&ts, &days, lo, hi, &all, true, n_pass)? };
+        let tool = if only.is_some() { vec![] } else { self.ranked(&ts, &days, &lo, &hi, &all, true, n_pass)? };
         if conv.is_empty() && tool.is_empty() {
             let raws: Vec<&str> = ts.iter().map(|t| t.raw.as_str()).collect();
-            let range = if lo > 0 || hi < i64::MAX { format!(" between {lo} and {hi}") } else { String::new() };
+            let range = if !lo.is_empty() || hi != "~" { format!(" between {} and {}", when(&lo), when(hi.trim_end_matches('~'))) } else { String::new() };
             writeln!(o, "nothing matches any of: {}{range}. Try other words for the same thing.", raws.join(" ")).unwrap();
             return Ok(());
         }
@@ -472,9 +488,9 @@ impl Memory<'_> {
         let rare: HashSet<usize> = by_df.into_iter().take(2).collect();
         let top = conv.iter().map(|h| h.s).fold(0.0, f64::max);
         let strong: Vec<&Hit> = conv.iter().filter(|h| rare.is_subset(&h.cover) || h.s >= 0.8 * top).collect();
-        let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut seen: BTreeMap<String, usize> = BTreeMap::new();
         for h in &strong {
-            *seen.entry(&h.date[..10.min(h.date.len())]).or_default() += 1;
+            *seen.entry(crate::time::local_day(&h.date)).or_default() += 1;
         }
         let days_line = if seen.is_empty() {
             String::new()
@@ -487,7 +503,10 @@ impl Memory<'_> {
         if order != "best" {
             writeln!(o, "STRONG MATCHES, {} first:", if order == "new" { "newest" } else { "oldest" }).unwrap();
             let mut s = strong.clone();
-            s.sort_by_key(|h| if order == "new" { -h.mid } else { h.mid });
+            s.sort_by(|a, b| (&a.date, a.mid).cmp(&(&b.date, b.mid)));
+            if order == "new" {
+                s.reverse();
+            }
             for h in s.iter().take(n + 3) {
                 writeln!(o, "{}", self.show(h, 700)?).unwrap();
             }
@@ -502,7 +521,7 @@ impl Memory<'_> {
         }
         let best_ids: HashSet<i64> = best.iter().map(|h| h.mid).collect();
         let mut late: Vec<&Hit> = strong.iter().copied().filter(|h| !best_ids.contains(&h.mid)).collect();
-        late.sort_by_key(|h| -h.mid);
+        late.sort_by(|a, b| (&b.date, b.mid).cmp(&(&a.date, a.mid)));
         late.truncate(3);
         if !late.is_empty() {
             o.push_str("LATEST MATCHES (newest first; a later message overrides an earlier one):\n");
@@ -523,10 +542,10 @@ impl Memory<'_> {
             // The user's own short messages lose to long replies on any ranking, and are often what is asked for.
             let q = ts.iter().filter(|t| t.df > 0).map(|t| t.fts.as_str()).collect::<Vec<_>>().join(" OR ");
             let mut st = self.c.prepare_cached(
-                "select p.id, p.mid, p.start, p.len, m.kind, m.date from f join p on p.id=f.rowid join m on m.i=p.mid where f match ? and p.mid>=? and p.mid<? and m.kind='user' order by bm25(f) limit 12",
+                "select p.id, p.mid, p.start, p.len, m.kind, m.date from f join p on p.id=f.rowid join m on m.i=p.mid where f match ? and m.date>=? and m.date<? and m.kind='user' order by bm25(f) limit 12",
             )?;
             let mut rows = HashMap::new();
-            let mut q = st.query(params![q, lo, hi])?;
+            let mut q = st.query(params![q, &lo, &hi])?;
             while let Some(r) = q.next()? {
                 rows.insert(r.get::<_, i64>(0)?, Row { mid: r.get(1)?, start: r.get(2)?, len: r.get(3)?, kind: r.get(4)?, date: r.get(5)? });
             }
@@ -557,14 +576,14 @@ impl Memory<'_> {
             return Ok(o + "timeline needs words: timeline WORDS\n");
         }
         let kinds = only.unwrap_or_else(|| CONVERSATION.iter().map(|s| s.to_string()).collect());
-        let pool = self.ranked(&ts, &days, lo, hi, &kinds, false, n_pass)?;
+        let pool = self.ranked(&ts, &days, &lo, &hi, &kinds, false, n_pass)?;
         if pool.is_empty() {
             return Ok(o + "nothing matches in the conversation; try recall\n");
         }
         let top = pool.iter().map(|h| h.s).fold(0.0, f64::max);
         let mut by: BTreeMap<String, (usize, &Hit)> = BTreeMap::new();
         for h in pool.iter().filter(|h| h.s >= 0.6 * top) {
-            let d = by.entry(h.date[..10.min(h.date.len())].to_owned()).or_insert((0, h));
+            let d = by.entry(crate::time::local_day(&h.date)).or_insert((0, h));
             d.0 += 1;
             if h.s > d.1.s {
                 d.1 = h;
@@ -577,7 +596,7 @@ impl Memory<'_> {
         }
         for d in ds {
             let (n, h) = by[d];
-            writeln!(o, "{d} {n:3} | {} {} {}: {}", h.mid, h.kind, h.date.get(11..16).unwrap_or(""), self.stretch(h, 230)?).unwrap();
+            writeln!(o, "{d} {n:3} | {} {} {}: {}", h.mid, h.kind, when(&h.date).get(11..).unwrap_or(""), self.stretch(h, 230)?).unwrap();
         }
         Ok(o)
     }
@@ -600,7 +619,11 @@ impl Memory<'_> {
             };
             let prev: Option<(i64, String, String)> = self
                 .c
-                .query_row("select i, kind, text from m where i<? and kind in ('user','talk') order by i desc limit 1", [i], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .query_row(
+                    "select i, kind, text from m where session=(select session from m where i=?1) and i<?1 and kind in ('user','talk') order by i desc limit 1",
+                    [i],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
                 .ok();
             if let Some((j, k2, x)) = prev {
                 writeln!(o, "-- before: {j} {k2}: {}", one_line(&x, 240)).unwrap();
@@ -619,22 +642,26 @@ impl Memory<'_> {
         Ok(o)
     }
 
-    /// A skim of n messages from id i, one line each.
-    pub fn skim(&self, i: i64, n: usize, every: bool) -> R<String> {
+    /// A one-line skim of the k messages either side of a message in its own
+    /// session, tool traffic included.
+    pub fn around(&self, id: i64, k: usize) -> R<String> {
+        let k = k.min(30) as i64;
+        let mut st = self.c.prepare(
+            "select * from (select i, kind, date, text from m where session=(select session from m where i=?1) and i<?1 order by i desc limit ?2)
+             union all select * from (select i, kind, date, text from m where session=(select session from m where i=?1) and i>=?1 order by i limit ?2+1)
+             order by 1",
+        )?;
         let mut o = String::new();
-        let kq = if every { "" } else { " and kind in ('user','talk')" };
-        let mut st = self.c.prepare(&format!("select i, kind, date, text from m where i>=?{kq} order by i limit ?"))?;
-        let mut q = st.query(params![i, n.min(60) as i64])?;
+        let mut q = st.query(params![id, k])?;
         while let Some(r) = q.next()? {
-            let (j, k, d, t): (i64, String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
-            writeln!(o, "{j} {k} {} | {}", when(&d), one_line(&t, 220)).unwrap();
+            let (j, kind, d, t): (i64, String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+            writeln!(o, "{j} {kind} {} | {}", when(&d), one_line(&t, 220)).unwrap();
+        }
+        if o.is_empty() {
+            return Ok(format!("{id}: no such message\n"));
         }
         o.push_str("(a skim shows the start of each message; open ID shows one whole)\n");
         Ok(o)
-    }
-
-    pub fn around(&self, id: i64, k: usize) -> R<String> {
-        self.skim((id - k as i64).max(0), 2 * k + 1, true)
     }
 
     pub fn day(&self, date: &str, page: usize, every: bool) -> R<String> {
@@ -642,15 +669,18 @@ impl Memory<'_> {
             return Ok("day needs a date: day 2026-10-09\n".into());
         }
         let mut o = String::new();
-        let mut st = self.c.prepare("select i, kind, date, text from m where date>=? and date<? order by i")?;
+        let Some((lo, hi)) = crate::time::day_range(date) else {
+            return Ok(format!("{date} is not a date\n"));
+        };
+        let mut st = self.c.prepare("select i, kind, date, text from m where date>=? and date<? order by date, i")?;
         let rows: Vec<(i64, String, String, String)> = st
-            .query_map(params![date, format!("{date}~")], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?
+            .query_map(params![lo, hi], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?
             .filter_map(Result::ok)
             .filter(|r| every || CONVERSATION.contains(&r.1.as_str()))
             .collect();
         let page = page.max(1);
         for (i, k, d, t) in rows.iter().skip((page - 1) * 120).take(120) {
-            writeln!(o, "{i} {k} {} | {}", d.get(11..16).unwrap_or(""), one_line(t, 200)).unwrap();
+            writeln!(o, "{i} {k} {} | {}", when(d).get(11..).unwrap_or(""), one_line(t, 200)).unwrap();
         }
         writeln!(o, "({} messages on {date}; page {page} of {}: page=N)", rows.len(), rows.len().div_ceil(120).max(1)).unwrap();
         Ok(o)
@@ -667,7 +697,7 @@ impl Memory<'_> {
             Ok(r) => r,
             Err(e) => return Ok(format!("not a regular expression ({e}); use recall for words\n")),
         };
-        let mut st = self.c.prepare("select i, kind, date, text from m where i>=? and i<? order by i desc")?;
+        let mut st = self.c.prepare("select i, kind, date, text from m where date>=? and date<? order by date desc, i desc")?;
         let mut q = st.query(params![lo, hi])?;
         let (mut conv, mut tool) = (vec![], vec![]);
         let mut scanned = true;

@@ -45,7 +45,7 @@ impl Format for ClaudeCode {
         {
             return;
         }
-        let (Some(uuid), Some(session), Some(date)) = (x["uuid"].as_str(), x["sessionId"].as_str(), x["timestamp"].as_str()) else {
+        let (Some(uuid), Some(session), Some(date)) = (x["uuid"].as_str(), x["sessionId"].as_str(), x["timestamp"].as_str().and_then(crate::time::parse)) else {
             return;
         };
         let message = |n: usize, kind: &'static str, text: String| Message {
@@ -53,7 +53,7 @@ impl Format for ClaudeCode {
             harness: "claude-code",
             session: session.to_owned(),
             kind,
-            date: date.get(..19).unwrap_or(date).to_owned(),
+            date: date.clone(),
             text,
         };
         match &x["message"]["content"] {
