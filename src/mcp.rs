@@ -105,7 +105,7 @@ fn check_move(memory: &str, a: &Value) -> Result<String, String> {
     let n: i64 = c
         .query_row("select count(*) from m where session=? and i between ? and ?", rusqlite::params![s1, from_id.min(to_id), from_id.max(to_id)], |r| r.get(0))
         .map_err(|e| e.to_string())?;
-    Ok(format!("{n} messages ({from_id} to {to_id}) move from '{memory}' to '{to}' once this call is filed, within seconds. They keep new ids there."))
+    Ok(format!("{n} messages ({from_id} to {to_id}) move from '{memory}' to '{to}' once this call is filed, within seconds. They get new ids there."))
 }
 
 /// The memory a resumed session was last switched to, from the daemon's
