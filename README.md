@@ -37,8 +37,14 @@ readers run beside the daemon's single writer, so there is no socket protocol.
 
 ## Harnesses
 
-`src/ingest.rs` defines `Format` (list log files, parse one line). Claude Code
-(`src/claude.rs`) is the only one so far.
+`src/ingest.rs` defines `Format` (list log files, parse one line of a file).
+Readers: Claude Code (`src/claude.rs`) and Libri (`src/libri.rs`).
+
+The Libri reader takes Libri's own chat and worker sessions from the stores of
+Libri's memory service (paths from /etc/libri/libri.toml), skips the records
+that service imported from harness logs, and files a named Libri memory's store
+to the hippo2 memory of the same id. It is isolated so it can be deleted with
+one module and one line in `sources()`; `HIPPO2_OFF=libri` turns it off.
 
 ## Evaluation
 

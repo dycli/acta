@@ -10,7 +10,7 @@ use crate::store::{self, Message, Writer};
 use rusqlite::{Connection, params};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct Record {
     pub message: Message,
@@ -20,10 +20,10 @@ pub struct Record {
 }
 
 /// A harness's log format. Each harness (Claude Code now; Codex, omp,
-/// OpenCode later) lists its log files and turns one line into records.
+/// OpenCode later) lists its log files and turns one line of a file into records.
 pub trait Format {
     fn files(&self) -> Vec<PathBuf>;
-    fn parse(&self, line: &[u8], out: &mut Vec<Record>);
+    fn parse(&self, path: &Path, line: &[u8], out: &mut Vec<Record>);
 }
 
 pub const DEFAULT_MEMORY: &str = "main";
@@ -103,10 +103,11 @@ impl Ingest {
                 }
                 pos += line.len() as u64;
                 records.clear();
-                format.parse(&line, &mut records);
+                format.parse(&path, &line, &mut records);
                 for r in records.drain(..) {
                     let session = r.message.session.clone();
-                    if let Some(to) = r.route.filter(|n| store::valid_name(n)) {
+                    // An assignment is recorded only when it changes the session's memory.
+                    if let Some(to) = r.route.filter(|n| store::valid_name(n) && self.routes.get(&session) != Some(n)) {
                         self.routes.insert(session.clone(), to.clone());
                         let m = &r.message;
                         routed.push([store::global_uid(&self.host, m), self.host.clone(), m.harness.to_owned(), session.clone(), to, m.date.clone()]);

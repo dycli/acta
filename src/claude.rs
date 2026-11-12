@@ -7,7 +7,7 @@
 use crate::ingest::{Format, Record};
 use crate::store::Message;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct ClaudeCode {
     pub root: PathBuf,
@@ -35,7 +35,7 @@ impl Format for ClaudeCode {
         out
     }
 
-    fn parse(&self, line: &[u8], out: &mut Vec<Record>) {
+    fn parse(&self, _path: &Path, line: &[u8], out: &mut Vec<Record>) {
         let Ok(x) = serde_json::from_slice::<Value>(line) else { return };
         let kind = x["type"].as_str().unwrap_or("");
         if !(kind == "user" || kind == "assistant")

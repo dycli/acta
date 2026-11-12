@@ -4,6 +4,7 @@
 
 mod claude;
 mod ingest;
+mod libri;
 mod mcp;
 mod search;
 mod spell;
@@ -19,6 +20,7 @@ hippo2 memories                     list memories
 hippo2 [--memory NAME] recall WORDS | open ID... | around ID [K] | timeline WORDS | day DATE | grep REGEX
                                     the MCP tools from the command line (memory defaults to main)
 environment: HIPPO2_HOME (default ~/.local/share/hippo2), HIPPO2_CLAUDE_PROJECTS (default ~/.claude/projects),
+             HIPPO2_LIBRI_CONFIG (default /etc/libri/libri.toml; HIPPO2_OFF=libri skips Libri),
              HIPPO2_OFF=spell (no spelling repair)";
 
 fn main() {
@@ -73,25 +75,41 @@ fn tool_args(cmd: &str, a: &[String]) -> serde_json::Value {
 
 fn run_pass() -> Result<(), String> {
     let mut ing = ingest::Ingest::open().map_err(|e| e.to_string())?;
-    let src = claude::ClaudeCode { root: claude::ClaudeCode::default_root() };
-    let t = Instant::now();
-    let p = ing.pass(&src).map_err(|e| e.to_string())?;
-    println!("{} files, {} MB, {} messages in {:.2} s", p.files, p.bytes / 1_000_000, p.messages, t.elapsed().as_secs_f64());
+    for (name, src) in sources() {
+        let t = Instant::now();
+        let p = ing.pass(src.as_ref()).map_err(|e| e.to_string())?;
+        println!("{name}: {} files, {} MB, {} messages in {:.2} s", p.files, p.bytes / 1_000_000, p.messages, t.elapsed().as_secs_f64());
+    }
     Ok(())
 }
 
 fn serve(interval: f64) -> Result<(), String> {
     let mut ing = ingest::Ingest::open().map_err(|e| e.to_string())?;
-    let src = claude::ClaudeCode { root: claude::ClaudeCode::default_root() };
+    let sources = sources();
     // Polling a directory listing and file sizes each second costs under a
     // millisecond for ~1,000 logs; inotify would add a dependency for no gain yet.
     loop {
-        let t = Instant::now();
-        match ing.pass(&src) {
-            Ok(p) if p.messages > 0 => eprintln!("filed {} messages from {} files in {} ms", p.messages, p.files, t.elapsed().as_millis()),
-            Ok(_) => {}
-            Err(e) => eprintln!("ingest failed: {e}"),
+        for (name, src) in &sources {
+            let t = Instant::now();
+            match ing.pass(src.as_ref()) {
+                Ok(p) if p.messages > 0 => eprintln!("{name}: filed {} messages from {} files in {} ms", p.messages, p.files, t.elapsed().as_millis()),
+                Ok(_) => {}
+                Err(e) => eprintln!("{name}: ingest failed: {e}"),
+            }
         }
         std::thread::sleep(Duration::from_secs_f64(interval));
     }
+}
+
+/// The logs this host has: Claude Code's always, Libri's stores when Libri is here.
+fn sources() -> Vec<(&'static str, Box<dyn ingest::Format>)> {
+    let mut out: Vec<(&'static str, Box<dyn ingest::Format>)> =
+        vec![("claude-code", Box::new(claude::ClaudeCode { root: claude::ClaudeCode::default_root() }))];
+    let off = std::env::var("HIPPO2_OFF").unwrap_or_default();
+    if !off.split(',').any(|x| x == "libri")
+        && let Some(l) = libri::Libri::discover()
+    {
+        out.push(("libri", Box::new(l)));
+    }
+    out
 }
