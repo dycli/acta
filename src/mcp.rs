@@ -76,8 +76,18 @@ pub fn call(memory: &mut String, name: &str, a: &Value) -> Result<String, String
     r.map_err(|e| format!("{name} could not do that ({e})"))
 }
 
+/// The memory a resumed session was last switched to, from the daemon's
+/// assignment events. Claude Code tells its MCP servers the session id in
+/// CLAUDE_CODE_SESSION_ID; other harnesses start in main until they call
+/// memory_use.
+fn resumed_memory() -> Option<String> {
+    let session = std::env::var("CLAUDE_CODE_SESSION_ID").ok()?;
+    let c = rusqlite::Connection::open_with_flags(store::home().join("state.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    c.query_row("select memory from assignments where session=? order by date desc, rowid desc limit 1", [session], |r| r.get(0)).ok()
+}
+
 pub fn serve() -> std::io::Result<()> {
-    let mut memory = crate::ingest::DEFAULT_MEMORY.to_owned();
+    let mut memory = resumed_memory().unwrap_or_else(|| crate::ingest::DEFAULT_MEMORY.to_owned());
     let stdin = std::io::stdin().lock();
     let mut out = std::io::stdout().lock();
     for line in stdin.lines() {
