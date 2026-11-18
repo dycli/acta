@@ -5,6 +5,7 @@
 mod backfill;
 mod claude;
 mod codex;
+mod libri_core;
 mod ingest;
 mod libri;
 mod mcp;
@@ -30,9 +31,11 @@ environment: HIPPO2_HOME (default ~/.local/share/hippo2); HIPPO2_TZ (days and ti
              log locations HIPPO2_CLAUDE_PROJECTS (~/.claude/projects), HIPPO2_CODEX_HOME (~/.codex),
              HIPPO2_OMP_SESSIONS (~/.omp/agent/sessions), HIPPO2_OPENCODE_DATA (~/.local/share/opencode),
              HIPPO2_MUSE_SESSIONS (~/.local/share/muse/sessions), HIPPO2_LIBRI_CONFIG (/etc/libri/libri.toml);
+             the Libri core: HIPPO2_LIBRI_CORE_SOCKET (libri-core/client.sock in $XDG_RUNTIME_DIR, else /run/user/UID), and
+             HIPPO2_LIBRI_CORE_TOKEN_FILE ($HIPPO2_HOME/libri-core.token), a read credential, without which it is not read;
              HIPPO2_DIRECTORY_MEMORIES=FOLDER=MEMORY,... files sessions run in a folder (or below it) to that memory;
              HIPPO2_MEMORY=NAME starts `hippo2 mcp` in that memory (set by a host such as Libri);
-             HIPPO2_OFF=NAME,... turns off readers (claude-code, codex, omp, opencode, muse, libri) or spelling repair (spell)";
+             HIPPO2_OFF=NAME,... turns off readers (libri-core, claude-code, codex, omp, opencode, muse, libri) or spelling repair (spell)";
 
 fn main() {
     let mut a: Vec<String> = std::env::args().skip(1).collect();
@@ -140,13 +143,19 @@ fn sources() -> Vec<(&'static str, ingest::Source)> {
     use ingest::Source::{Lines, Table};
     let off = std::env::var("HIPPO2_OFF").unwrap_or_default();
     let on = |name: &str| !off.split(',').any(|x| x == name);
-    let mut out: Vec<(&'static str, ingest::Source)> = vec![
+    let mut out: Vec<(&'static str, ingest::Source)> = Vec::new();
+    // First: the core's log names the harness sessions it runs, which the
+    // file readers then leave out.
+    if let Some(c) = libri_core::Core::discover() {
+        out.push((libri_core::HARNESS, ingest::Source::Core(c)));
+    }
+    out.extend([
         ("claude-code", Lines(Box::new(claude::ClaudeCode { root: claude::ClaudeCode::default_root() }))),
         ("codex", Lines(Box::new(codex::Codex { root: codex::Codex::default_root() }))),
         ("omp", Lines(Box::new(omp::Omp { root: omp::Omp::default_root() }))),
         ("muse", Lines(Box::new(muse::Muse { root: muse::Muse::default_root() }))),
         ("opencode", Table(Box::new(opencode::OpenCode { root: opencode::OpenCode::default_root() }))),
-    ];
+    ]);
     if let Some(l) = libri::Libri::discover() {
         out.push(("libri", Lines(Box::new(l))));
     }

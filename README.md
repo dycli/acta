@@ -20,6 +20,7 @@ reminders, environment blocks), compaction summaries and subagent sessions.
 
 | Reader | Logs | Notes |
 |---|---|---|
+| `libri-core` (`src/libri_core.rs`) | The Libri core's log, `GET /v1/events?deltas=false` on its `client.sock` | Whole messages and tool calls past a cursor kept in `state.db`; ephemeral sessions left out; on only where `$HIPPO2_HOME/libri-core.token` holds a credential with the `read` scope (`libri credential add hippo2 --scope read`) |
 | `claude-code` (`src/claude.rs`) | `~/.claude/projects/*/*.jsonl` | Claude Code deletes logs after 30 days; see Backfill |
 | `codex` (`src/codex.rs`) | `~/.codex/sessions/Y/M/D/rollout-*.jsonl`, `~/.codex/archived_sessions/` | user text from `user_message` events; sessions with originator `libri` left out |
 | `omp` (`src/omp.rs`) | `~/.omp/agent/sessions/*/*.jsonl` | |
@@ -32,7 +33,10 @@ harness session per chat and worker and lists them in
 `<state>/sessions/<chat>.json`; their messages are dropped from the Claude
 Code and OpenCode logs as they are filed. Codex sessions with originator
 `libri` are left out whole. Libri keeps its omp, Pi and Muse sessions in its
-own state folder, which no reader looks at. `HIPPO2_OFF=codex,...` turns readers off.
+own state folder, which no reader looks at. A session the Libri core runs is
+recorded once, from the core's log: each session's record names the
+harness's own id for it (its `handle`), and the harness's log of that id is
+left out. `HIPPO2_OFF=codex,...` turns readers off.
 
 A log file is read from the byte offset reached last time. One that shrank
 or whose first bytes changed was rewritten and is read again from the start;

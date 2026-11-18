@@ -2,7 +2,8 @@
 //! time, and only complete lines are taken; a file that shrank or whose first
 //! bytes changed was rewritten, and is read again from the start (the uid
 //! check drops what is already stored). A harness that keeps its sessions in
-//! SQLite is read past a cursor it chooses (OpenCode: the last update time).
+//! SQLite is read past a cursor it chooses (OpenCode: the last update time),
+//! and the Libri core's log past the cursor of its last event (libri_core.rs).
 //!
 //! Every message files to the memory its session is routed to: main until the
 //! session calls memory_use, or, for a session run in a folder the host routes
@@ -16,7 +17,7 @@
 
 use crate::store::{self, Message, Writer};
 use rusqlite::{Connection, params};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -75,6 +76,7 @@ pub trait Table {
 pub enum Source {
     Lines(Box<dyn Format>),
     Table(Box<dyn Table>),
+    Core(crate::libri_core::Core),
 }
 
 pub const DEFAULT_MEMORY: &str = "main";
@@ -133,6 +135,15 @@ pub struct Ingest {
     errors: HashMap<PathBuf, String>,
     /// The harness sessions Libri runs: its own record holds their turns.
     pub libri: Option<crate::libri::Sessions>,
+    /// The Libri core's sessions, by id, as their records last read.
+    core: HashMap<String, crate::libri_core::Session>,
+    /// Their harnesses' own ids: the core's log holds their turns, so the
+    /// file readers leave them out.
+    handles: HashSet<String>,
+    /// Core sessions read and not yet committed to state.db.
+    core_read: Vec<(String, crate::libri_core::Session)>,
+    /// The cursor last committed for each core, by its socket.
+    cursors: HashMap<PathBuf, String>,
 }
 
 #[derive(Default, Debug)]
@@ -147,6 +158,8 @@ pragma journal_mode=wal;
 create table if not exists files(path text primary key, pos integer not null, head blob not null default x'');
 create table if not exists assignments(uid text primary key, host text not null, harness text not null, session text not null, memory text not null, date text not null);
 create table if not exists moves(uid text primary key, session text not null, source text not null, from_id integer not null, to_id integer not null, target text not null, date text not null, done integer not null default 0);
+create table if not exists core_sessions(id text primary key, handle text, ephemeral integer not null, cwd text not null);
+create table if not exists core_cursors(socket text primary key, cursor text not null);
 ";
 
 impl Ingest {
@@ -168,7 +181,31 @@ impl Ingest {
             .collect::<Result<_, _>>()?;
         let rules = directory_rules(&std::env::var("HIPPO2_DIRECTORY_MEMORIES").unwrap_or_default())
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(format!("HIPPO2_DIRECTORY_MEMORIES: {e}").into()))?;
-        Ok(Ingest { state, files, routes, rules, writers: HashMap::new(), host: store::host(), routed: vec![], moves: vec![], errors: HashMap::new(), libri: crate::libri::state().map(|s| crate::libri::Sessions::new(&s)) })
+        let core: HashMap<String, crate::libri_core::Session> = state
+            .prepare("select id, handle, ephemeral, cwd from core_sessions")?
+            .query_map([], |r| Ok((r.get(0)?, crate::libri_core::Session { handle: r.get(1)?, ephemeral: r.get(2)?, cwd: r.get(3)? })))?
+            .collect::<Result<_, _>>()?;
+        let handles = core.values().filter_map(|s| s.handle.clone()).collect();
+        let cursors = state
+            .prepare("select socket, cursor from core_cursors")?
+            .query_map([], |r| Ok((PathBuf::from(r.get::<_, String>(0)?), r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        Ok(Ingest {
+            state,
+            files,
+            routes,
+            rules,
+            writers: HashMap::new(),
+            host: store::host(),
+            routed: vec![],
+            moves: vec![],
+            errors: HashMap::new(),
+            libri: crate::libri::state().map(|s| crate::libri::Sessions::new(&s)),
+            core,
+            handles,
+            core_read: vec![],
+            cursors,
+        })
     }
 
     pub fn writer(&mut self, name: &str) -> rusqlite::Result<&mut Writer> {
@@ -186,6 +223,9 @@ impl Ingest {
     /// its session's memory. Returns whether the message was new.
     pub fn file(&mut self, r: Record) -> rusqlite::Result<bool> {
         if r.message.harness != "libri" && self.libri.as_ref().is_some_and(|l| l.holds(&r.message.session)) {
+            return Ok(false);
+        }
+        if r.message.harness != crate::libri_core::HARNESS && self.handles.contains(&r.message.session) {
             return Ok(false);
         }
         let session = r.message.session.clone();
@@ -212,12 +252,21 @@ impl Ingest {
 
     /// Commit the memories, then the events and the position reached.
     fn commit(&mut self, position: Option<(&Path, u64, &[u8])>) -> rusqlite::Result<()> {
+        self.commit_at(position, None)
+    }
+
+    /// Commit the memories, then the state: a file's position or a core's
+    /// cursor with what else was read.
+    fn commit_at(&mut self, position: Option<(&Path, u64, &[u8])>, cursor: Option<(&Path, &str)>) -> rusqlite::Result<()> {
         for w in self.writers.values_mut() {
             w.commit()?;
         }
         let tx = self.state.transaction()?;
         if let Some((path, pos, head)) = position {
             tx.execute("insert or replace into files values(?,?,?)", params![path.to_string_lossy(), pos as i64, head])?;
+        }
+        if let Some((socket, cursor)) = cursor {
+            tx.execute("insert or replace into core_cursors values(?,?)", params![socket.to_string_lossy(), cursor])?;
         }
         for a in self.routed.drain(..) {
             tx.execute("insert or ignore into assignments values(?,?,?,?,?,?)", rusqlite::params_from_iter(a))?;
@@ -227,6 +276,9 @@ impl Ingest {
                 "insert or ignore into moves(uid, session, source, from_id, to_id, target, date) values(?,?,?,?,?,?,?)",
                 params![uid, session, source, mv.from_id, mv.to_id, mv.to, date],
             )?;
+        }
+        for (id, s) in self.core_read.drain(..) {
+            tx.execute("insert or replace into core_sessions values(?,?,?,?)", params![id, s.handle, s.ephemeral, s.cwd])?;
         }
         tx.commit()?;
         self.apply_moves()
@@ -261,6 +313,88 @@ impl Ingest {
         match source {
             Source::Lines(f) => self.pass_lines(f.as_ref()),
             Source::Table(t) => self.pass_table(t.as_ref()),
+            Source::Core(c) => self.pass_core(c),
+        }
+    }
+
+    /// Take in what the Libri core's log has gained, a page at a time: the
+    /// memories first, then the cursor and the session records.
+    fn pass_core(&mut self, core: &crate::libri_core::Core) -> rusqlite::Result<Pass> {
+        use crate::libri_core::Event;
+        let mut done = Pass::default();
+        let key = core.socket.clone();
+        loop {
+            let events = match core.read(self.cursors.get(&key).map(String::as_str)) {
+                Ok(events) => {
+                    self.errors.remove(&key);
+                    events
+                }
+                // The daemon is away or restarting: the next pass reads on from the same cursor.
+                Err(e) => {
+                    self.failed(&key, e);
+                    return Ok(done);
+                }
+            };
+            let Some(last) = events.last().map(|(cursor, _)| cursor.clone()) else { return Ok(done) };
+            let full = events.len() >= crate::libri_core::PAGE;
+            let mut records = Vec::new();
+            for (_, event) in events {
+                match event {
+                    Some(Event::Session(id, session)) => self.core_session(id, session),
+                    Some(Event::Item { session, date, item }) => {
+                        let known = match self.core.get(&session) {
+                            Some(known) => known.clone(),
+                            // Created before the log's first kept event.
+                            None => match core.session(&session) {
+                                Ok(known) => {
+                                    self.core_session(session.clone(), known.clone());
+                                    known
+                                }
+                                Err(e) => {
+                                    self.failed(&key, e);
+                                    return Ok(done);
+                                }
+                            },
+                        };
+                        if known.ephemeral {
+                            continue;
+                        }
+                        crate::libri_core::records(&session, &date, &item, &mut records);
+                        for mut r in records.drain(..) {
+                            r.directory = Some(known.cwd.clone());
+                            if self.file(r)? {
+                                done.messages += 1;
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+            done.files = 1;
+            self.commit_at(None, Some((&key, &last)))?;
+            self.cursors.insert(key.clone(), last);
+            if !full {
+                return Ok(done);
+            }
+        }
+    }
+
+    fn core_session(&mut self, id: String, session: crate::libri_core::Session) {
+        if self.core.get(&id) == Some(&session) {
+            return;
+        }
+        if let Some(handle) = &session.handle {
+            self.handles.insert(handle.clone());
+        }
+        self.core.insert(id.clone(), session.clone());
+        self.core_read.push((id, session));
+    }
+
+    /// A source's failure, logged once while it lasts.
+    fn failed(&mut self, key: &Path, e: String) {
+        if self.errors.get(key) != Some(&e) {
+            eprintln!("{}: {e}", key.display());
+            self.errors.insert(key.to_path_buf(), e);
         }
     }
 
@@ -339,11 +473,7 @@ impl Ingest {
                 }
                 // Another program owns the file; a busy moment passes, a lasting fault is logged once.
                 Err(e) => {
-                    let e = e.to_string();
-                    if self.errors.get(&db) != Some(&e) {
-                        eprintln!("{}: {e}", db.display());
-                        self.errors.insert(db.clone(), e);
-                    }
+                    self.failed(&db, e.to_string());
                     continue;
                 }
             };
