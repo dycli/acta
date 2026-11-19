@@ -55,6 +55,9 @@ pub enum Event {
     Session(String, Session),
     /// A whole item of a session, at a stored time.
     Item { session: String, date: String, item: Value },
+    /// Events the core no longer keeps were passed over; the stream
+    /// resumes after them. What they held is not in memory.
+    Gap(Value),
 }
 
 impl Core {
@@ -80,14 +83,6 @@ impl Core {
             out.push((at, meaning(&event)));
         }
         Ok(out)
-    }
-
-    /// One session's record, for a session whose creation is before the
-    /// log's first kept event.
-    pub fn session(&self, id: &str) -> Result<Session, String> {
-        let body = self.get(&format!("/v1/sessions/{id}"))?;
-        let read: Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
-        session(&read["session"]).ok_or_else(|| format!("the record of {id} is not one"))
     }
 
     /// A GET on the socket, as HTTP/1.1 with the connection closed after it.
@@ -164,7 +159,7 @@ fn session(record: &Value) -> Option<Session> {
     })
 }
 
-/// A session's record or a whole item; None for any other event.
+/// A session's record, a whole item or a gap; None for any other event.
 fn meaning(event: &Value) -> Option<Event> {
     match event["type"].as_str()? {
         "session.created" | "session.updated" => {
@@ -176,6 +171,7 @@ fn meaning(event: &Value) -> Option<Event> {
             date: crate::time::parse(event["at"].as_str()?)?,
             item: event["item"].clone(),
         }),
+        "gap" => Some(Event::Gap(event.clone())),
         _ => None,
     }
 }
@@ -238,5 +234,6 @@ mod tests {
         let Some(Event::Item { date, .. }) = meaning(&done) else { panic!() };
         assert_eq!(date, "2026-11-18T12:00:03");
         assert!(meaning(&json!({"cursor": "3", "at": "t", "type": "turn.completed"})).is_none());
+        assert!(matches!(meaning(&json!({"cursor": "4", "at": "t", "type": "gap"})), Some(Event::Gap(_))));
     }
 }

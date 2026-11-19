@@ -19,6 +19,9 @@ and shows:
   transcript, so the reader of transcripts was running throughout;
 - hippo2 killed in the middle and started again, and the daemon stopped and
   started again while hippo2 runs, leave no message out and file none twice;
+- hippo2 started with its cursor deleted, as by a stop between the
+  memories' commit and the cursor's, reads the whole log again to the same
+  cursor and files nothing twice;
 - the credential cannot start a session: the read scope reads only;
 - with the check's folder gone, no holder or driver is left running.
 
@@ -224,6 +227,17 @@ def expected():
     return messages, records
 
 
+def stored_cursor():
+    """The cursor hippo2 last stored for the core, or None."""
+    connection = sqlite3.connect(f"file:{hippo_home / 'state.db'}?mode=ro", uri=True)
+    try:
+        row = connection.execute("select cursor from core_cursors").fetchone()
+    except sqlite3.OperationalError:
+        row = None
+    connection.close()
+    return row[0] if row else None
+
+
 def settled(want):
     """Waits for hippo2 to hold `want` messages from the core, or for the
     time to settle to pass."""
@@ -276,6 +290,21 @@ try:
     messages, records = expected()
     settled({uid for uid, *_ in messages})
     hippo2.stop()
+
+    # The cursor deleted, as a stop between the memories' commit and the
+    # cursor's would leave it: the whole log is read again.
+    last = stored_cursor()
+    ok(last is not None, "hippo2 stored no cursor for the core")
+    connection = sqlite3.connect(hippo_home / "state.db")
+    connection.execute("delete from core_cursors")
+    connection.commit()
+    connection.close()
+    hippo2.start()
+    deadline = time.monotonic() + SETTLE
+    while stored_cursor() != last and time.monotonic() < deadline:
+        time.sleep(0.2)
+    ok(stored_cursor() == last, f"hippo2 read the log again to {stored_cursor()}, not {last}")
+    hippo2.stop()
     rows = filed()
 
     kept = next(r for r in records.values() if r.get("name") == "kept")
@@ -312,7 +341,7 @@ try:
     ok(kept["handle"] in transcripts, "the core session left no Claude Code transcript to leave out")
     print(
         f"hippo2 filed {len(from_core)} messages of {len(messages)} from the core's log, none twice, across a hippo2"
-        f" kill and a daemon restart; none from the core session's transcript or the ephemeral session; and"
+        f" kill, a daemon restart and a read from the log's start; none from the core session's transcript or the ephemeral session; and"
         f" {len(by_hand_rows)} from the session outside the core",
         flush=True,
     )

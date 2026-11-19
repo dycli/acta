@@ -342,19 +342,16 @@ impl Ingest {
                 match event {
                     Some(Event::Session(id, session)) => self.core_session(id, session),
                     Some(Event::Item { session, date, item }) => {
-                        let known = match self.core.get(&session) {
-                            Some(known) => known.clone(),
-                            // Created before the log's first kept event.
-                            None => match core.session(&session) {
-                                Ok(known) => {
-                                    self.core_session(session.clone(), known.clone());
-                                    known
-                                }
-                                Err(e) => {
-                                    self.failed(&key, e);
-                                    return Ok(done);
-                                }
-                            },
+                        // The core keeps every event of a session while it
+                        // keeps the session, so its record came first. One
+                        // missing would leave unknown whether the session is
+                        // ephemeral: the reader stops at the item, its cursor
+                        // kept, rather than file it. Retention in the core,
+                        // with `gap`, is what would make this a case to read
+                        // the record for.
+                        let Some(known) = self.core.get(&session).cloned() else {
+                            self.failed(&key, format!("an item of {session}, whose record the log never gave: reading stops here"));
+                            return Ok(done);
                         };
                         if known.ephemeral {
                             continue;
@@ -367,6 +364,9 @@ impl Ingest {
                             }
                         }
                     }
+                    // Not in the core yet: it keeps every event. Said each time,
+                    // as each gap loses something of its own.
+                    Some(Event::Gap(gap)) => eprintln!("{}: the core's log passed over events it no longer keeps, which are not in memory: {gap}", key.display()),
                     None => {}
                 }
             }
