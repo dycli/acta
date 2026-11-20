@@ -140,7 +140,10 @@ impl Format for Libri {
             return;
         };
         let kind = match x["kind"].as_str().unwrap_or("") {
-            "user" | "work" | "from" => "user",
+            "user" | "work" => "user",
+            // Another agent's words to a worker (main's or another worker's),
+            // filed apart from the person's as the core's log files them.
+            "from" => "from",
             "note" if text == "subagent" => return,
             "note" => "user", // a routine's prompt or Libri's own notice to the agent
             "talk" | "to" => "talk",
@@ -319,6 +322,10 @@ mod tests {
         assert_eq!((r[0].message.session.as_str(), r[0].message.kind), ("main/ford-2026-11-11-0841", "talk"));
         let echo = r#"{"i":7,"kind":"echo","text":"ok","size":2,"date":"2026-11-11T09:02:00-05:00"}"#;
         assert_eq!(parse("/s/hippo/workers/w/main/2026-11-11.jsonl", echo)[0].message.kind, "result");
+        let from = r#"{"date":"2026-11-13T14:21:03-05:00","kind":"from","text":"Bob (reply): The audit is written."}"#;
+        let r = parse_at("/v/task/ada-2026-11-13-1000/log.jsonl", 512, from);
+        let m = &r[0].message;
+        assert_eq!((m.uid.as_str(), m.session.as_str(), m.kind, m.text.as_str()), ("t512", "main/ada-2026-11-13-1000", "from", "Bob (reply): The audit is written."));
         let fork = r#"{"i":86871,"kind":"note","text":"subagent","size":14,"date":"2026-11-04T21:07:57-05:00"}"#;
         assert!(parse("/s/hippo/workers/w/main/2026-11-04.jsonl", fork).is_empty());
     }
