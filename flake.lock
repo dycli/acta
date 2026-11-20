@@ -200,11 +200,11 @@
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1795128348,
-        "narHash": "sha256-NSQT0yVkYdO8ChA8c39pxOwrUjax38PMkhBZ2qOABIA=",
+        "lastModified": 1795180316,
+        "narHash": "sha256-U86QluJe2VVLfcCP8X+gasO7Q9MueNzH0I+bP0uRUsI=",
         "ref": "core-skeleton",
-        "rev": "3bdbea2395ff61b2333d5ecfb203ce9d7150ed76",
-        "revCount": 1772,
+        "rev": "c6ca8d828abacf9f0a9926e23687735c1f76607a",
+        "revCount": 1773,
         "type": "git",
         "url": "https://github.com/dycli/libri"
       },
