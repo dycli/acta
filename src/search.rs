@@ -403,7 +403,7 @@ impl Memory<'_> {
     /// ids follow the log's order; across sessions they interleave.
     fn next_conversation(&self, after: i64, n: usize) -> R<Vec<(i64, String, String)>> {
         let mut st = self.c.prepare_cached(
-            "select i, kind, text from m where session=(select session from m where i=?1) and i>?1 and kind in ('user','talk') order by i limit ?2",
+            "select i, kind, text from m where session=(select session from m where i=?1) and i>?1 and kind in ('user','talk','from') order by i limit ?2",
         )?;
         st.query_map(params![after, n as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect()
     }
@@ -623,7 +623,7 @@ impl Memory<'_> {
             let prev: Option<(i64, String, String)> = self
                 .c
                 .query_row(
-                    "select i, kind, text from m where session=(select session from m where i=?1) and i<?1 and kind in ('user','talk') order by i desc limit 1",
+                    "select i, kind, text from m where session=(select session from m where i=?1) and i<?1 and kind in ('user','talk','from') order by i desc limit 1",
                     [i],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )

@@ -15,6 +15,10 @@ and shows:
   whose id is the session's handle;
 - a session started ephemeral is filed neither from the log nor from its
   transcript;
+- a child's report of its turn is filed under its parent as a `report`
+  naming the child, not as the person's words and not as a second copy of
+  the child's last message; and what the child sends its parent as a
+  session is filed as `from`, naming the child;
 - a Claude Code session run outside the core is still filed from its
   transcript, so the reader of transcripts was running throughout;
 - hippo2 killed in the middle and started again, and the daemon stopped and
@@ -179,6 +183,38 @@ def turn(session, words):
     libri("send", "--wait", session, words)
 
 
+def show(session):
+    return json.loads(libri("session", "show", session))["session"]
+
+
+def idle_with(session, test):
+    """Waits for a session to be idle with nothing queued and an item of
+    its log that passes `test`."""
+    deadline = time.monotonic() + SETTLE
+    while time.monotonic() < deadline:
+        record = show(session)
+        items = [e["item"] for e in log_events() if e["type"] == "item.completed" and e["session"] == record["id"]]
+        if record["state"] == "idle" and record["queued"] == 0 and any(test(item) for item in items):
+            return
+        time.sleep(0.2)
+    raise SystemExit(f"{session} did not settle\n{logs()}")
+
+
+def session_token(session):
+    """The credential the core gave a session, read from its harness's
+    environment, as any command the session runs has it."""
+    for pid in strays():
+        try:
+            environ = dict(
+                entry.split(b"=", 1) for entry in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0") if b"=" in entry
+            )
+        except OSError:
+            continue
+        if environ.get(b"LIBRI_SESSION") == session.encode() and b"LIBRI_TOKEN" in environ:
+            return environ[b"LIBRI_TOKEN"].decode()
+    raise SystemExit(f"no process of {session} holds its credential\n{logs()}")
+
+
 def log_events():
     return [json.loads(line) for line in libri("events", "--no-deltas").splitlines() if line.strip()]
 
@@ -222,8 +258,16 @@ def expected():
             continue
         if records[e["session"]].get("ephemeral"):
             continue
-        kind = "user" if item["role"] == "user" else "talk"
-        messages.append((f"{item['id']}:0", e["session"], kind, item["text"]))
+        origin = item.get("origin") or {}
+        if item["role"] != "user":
+            kind, text = "talk", item["text"]
+        elif origin.get("kind") == "session":
+            kind, text = "from", f"From the session {origin['id']}:\n\n{item['text']}"
+        elif origin.get("kind") == "report":
+            kind, text = "report", f"The session {origin['session']} reported the end of its turn {origin['turn']}."
+        else:
+            kind, text = "user", item["text"]
+        messages.append((f"{item['id']}:0", e["session"], kind, text))
     return messages, records
 
 
@@ -287,6 +331,24 @@ try:
     turn("kept", "Asked after the daemon started again.")
     turn("kept", "Count from 1 to 3, one number per line.")
 
+    # A child of kept: its turn's end comes to kept as a report, and it
+    # sends to kept as a session, with the credential the core gave it.
+    kept_id = show("kept")["id"]
+    libri("session", "start", "--harness", "claude", "--cwd", str(work), "--name", "child", "--parent", kept_id,
+          "Words for the child.")
+    libri("wait", "child")
+    idle_with("kept", lambda item: (item.get("origin") or {}).get("kind") == "report")
+    child_id = show("child")["id"]
+    connection = UnixConnection(str(runtime / "client.sock"))
+    connection.request(
+        "POST", f"/v1/sessions/{kept_id}/inputs", body=json.dumps({"text": "Words from the child."}),
+        headers={"Authorization": f"Bearer {session_token(child_id)}", "Content-Type": "application/json"},
+    )
+    answer = connection.getresponse()
+    answer.read()
+    ok(answer.status == 202, f"the child's send to its parent: {answer.status}")
+    idle_with("kept", lambda item: (item.get("origin") or {}).get("kind") == "session")
+
     messages, records = expected()
     settled({uid for uid, *_ in messages})
     hippo2.stop()
@@ -335,13 +397,30 @@ try:
     said = Counter(text for _, session, _, text in messages if session == kept["id"])
     held = Counter(row[4] for row in rows if row[2] in (kept["id"], kept["handle"]))
     ok(said == held, f"the core session's words are filed {held}, and said {said}")
+    under_kept = [row for row in rows if row[1] == "libri-core" and row[2] == kept["id"]]
+    reports = [row for row in under_kept if row[3] == "report"]
+    ok(
+        [row[4] for row in reports] and all(child_id in row[4] for row in reports),
+        f"the child's reports are filed under its parent as {[row[3:] for row in reports]}",
+    )
+    from_child = [row for row in under_kept if row[3] == "from"]
+    ok(
+        [row[4] for row in from_child] == [f"From the session {child_id}:\n\nWords from the child."],
+        f"the child's words to its parent are filed as {[row[3:] for row in from_child]}",
+    )
+    child_said = {m[3] for m in messages if m[1] == child_id and m[2] == "talk"}
+    ok(
+        not [row for row in under_kept if row[3] == "user" and row[4] in child_said | {"Words from the child."}],
+        "a child's words are filed under its parent as the person's",
+    )
     by_hand_rows = [row for row in rows if row[1] == "claude-code" and row[2] == outside]
     ok(len(by_hand_rows) == 2, f"the session outside the core is filed as {len(by_hand_rows)} messages, not 2")
     transcripts = {p.stem for p in (claude_config / "projects").glob("*/*.jsonl")}
     ok(kept["handle"] in transcripts, "the core session left no Claude Code transcript to leave out")
     print(
         f"hippo2 filed {len(from_core)} messages of {len(messages)} from the core's log, none twice, across a hippo2"
-        f" kill, a daemon restart and a read from the log's start; none from the core session's transcript or the ephemeral session; and"
+        f" kill, a daemon restart and a read from the log's start; none from the core session's transcript or the ephemeral session;"
+        f" a child's {len(reports)} report and {len(from_child)} message under its parent, under their own kinds; and"
         f" {len(by_hand_rows)} from the session outside the core",
         flush=True,
     )

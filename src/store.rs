@@ -10,9 +10,11 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// The kinds that carry the conversation. Tool calls and their output are
-/// indexed too but shown apart.
-pub const CONVERSATION: [&str; 2] = ["user", "talk"];
+/// The kinds that carry the conversation: the person's words, the agent's,
+/// and another agent's words to it (`from`, from the Libri core's log).
+/// Tool calls and their output, and a child's report that its turn ended,
+/// are indexed too but shown apart.
+pub const CONVERSATION: [&str; 3] = ["user", "talk", "from"];
 
 /// Characters per passage: a long reply or tool result is ranked and shown by its parts.
 const PASSAGE: usize = 1600;

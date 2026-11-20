@@ -180,6 +180,12 @@ fn meaning(event: &Value) -> Option<Event> {
 /// Reasoning and the harness's notices are left out, as the file readers
 /// leave out thinking and bookkeeping, and so are the calls a harness's own
 /// subagent made, as their sessions are.
+///
+/// A user message is the person's own only when the owner or a credential
+/// sent it. One another session sent is filed as `from`, with the sender
+/// named. A child's report of its turn is filed as `report`, naming the
+/// child and the turn, without its text: that is the child's last message,
+/// filed already under the child.
 pub fn records(session: &str, date: &str, item: &Value, out: &mut Vec<Record>) {
     let Some(id) = item["id"].as_str() else { return };
     let message = |n: usize, kind: &'static str, text: String| Message {
@@ -192,8 +198,18 @@ pub fn records(session: &str, date: &str, item: &Value, out: &mut Vec<Record>) {
     };
     match item["kind"].as_str() {
         Some("message") => {
-            let kind = if item["role"] == "user" { "user" } else { "talk" };
-            out.push(Record::new(message(0, kind, item["text"].as_str().unwrap_or("").to_owned())));
+            let text = item["text"].as_str().unwrap_or("");
+            let origin = &item["origin"];
+            let (kind, text) = match (item["role"].as_str(), origin["kind"].as_str()) {
+                (Some("user"), Some("session")) => ("from", format!("From the session {}:\n\n{text}", origin["id"].as_str().unwrap_or("?"))),
+                (Some("user"), Some("report")) => (
+                    "report",
+                    format!("The session {} reported the end of its turn {}.", origin["session"].as_str().unwrap_or("?"), origin["turn"].as_str().unwrap_or("?")),
+                ),
+                (Some("user"), _) => ("user", text.to_owned()),
+                _ => ("talk", text.to_owned()),
+            };
+            out.push(Record::new(message(0, kind, text)));
         }
         Some("tool_call") if item["parent"].is_null() => {
             let name = item["name"].as_str().unwrap_or("");
@@ -219,8 +235,22 @@ mod tests {
         records("ses_1", at, &json!({"id": "itm_4", "kind": "tool_call", "name": "memory_use", "input": {"name": "tutor"}, "output": "ok", "status": "completed"}), &mut out);
         records("ses_1", at, &json!({"id": "itm_5", "kind": "tool_call", "name": "shell", "input": {}, "output": "", "status": "completed", "parent": "itm_4"}), &mut out);
         records("ses_1", at, &json!({"id": "itm_6", "kind": "notice", "text": "compacted"}), &mut out);
+        records("ses_1", at, &json!({"id": "itm_7", "kind": "message", "role": "user", "text": "from a bot", "origin": {"kind": "credential", "id": "crd_1", "name": "bot"}}), &mut out);
+        records("ses_1", at, &json!({"id": "itm_8", "kind": "message", "role": "user", "text": "look here", "origin": {"kind": "session", "id": "ses_2"}}), &mut out);
+        records("ses_1", at, &json!({"id": "itm_9", "kind": "message", "role": "user", "text": "Found it.", "origin": {"kind": "report", "session": "ses_2", "turn": "trn_2"}}), &mut out);
         let got: Vec<_> = out.iter().map(|r| (r.message.uid.as_str(), r.message.kind, r.message.text.as_str())).collect();
-        assert_eq!(got, [("itm_1:0", "user", "hello"), ("itm_2:0", "talk", "hi"), ("itm_4:0", "tool", r#"memory_use {"name":"tutor"}"#), ("itm_4:1", "result", "ok")]);
+        assert_eq!(
+            got,
+            [
+                ("itm_1:0", "user", "hello"),
+                ("itm_2:0", "talk", "hi"),
+                ("itm_4:0", "tool", r#"memory_use {"name":"tutor"}"#),
+                ("itm_4:1", "result", "ok"),
+                ("itm_7:0", "user", "from a bot"),
+                ("itm_8:0", "from", "From the session ses_2:\n\nlook here"),
+                ("itm_9:0", "report", "The session ses_2 reported the end of its turn trn_2."),
+            ]
+        );
         assert_eq!(out[2].route.as_deref(), Some("tutor"));
     }
 
