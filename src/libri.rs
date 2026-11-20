@@ -140,10 +140,11 @@ impl Format for Libri {
             return;
         };
         let kind = match x["kind"].as_str().unwrap_or("") {
-            "user" | "work" => "user",
-            // Another agent's words to a worker (main's or another worker's),
+            "user" => "user",
+            // Another agent's words: a worker's to the chat that started it
+            // (`work`), or main's or another worker's to a worker (`from`),
             // filed apart from the person's as the core's log files them.
-            "from" => "from",
+            "work" | "from" => "from",
             "note" if text == "subagent" => return,
             "note" => "user", // a routine's prompt or Libri's own notice to the agent
             "talk" | "to" => "talk",
@@ -311,6 +312,10 @@ mod tests {
         let m = &r[0].message;
         assert_eq!((m.uid.as_str(), m.session.as_str(), m.kind, m.date.as_str()), ("100332", "main/bridge", "talk", "2026-11-12T03:50:50"));
         assert!(r[0].route.is_none());
+        let work = r#"{"i":110204,"kind":"work","chat":"bridge","text":"[Ada] reply (ada-2026-11-18-1033)\nThe fix is pushed.","size":49,"date":"2026-11-20T13:23:00-05:00"}"#;
+        let r = parse("/s/hippo/main/2026-11-20.jsonl", work);
+        let m = &r[0].message;
+        assert_eq!((m.uid.as_str(), m.session.as_str(), m.kind), ("110204", "main/bridge", "from"));
         let imported = r#"{"i":5,"kind":"user","chat":"jump-back-miniman","text":"Jump back into miniman","size":22,"date":"2026-10-13T20:01:02-04:00","src":{"h":"claude","s":"97a3007f-cdd4-406d-8f2e-e4edba75ca6d"}}"#;
         assert!(parse("/s/hippo/main/2026-10-13.jsonl", imported).is_empty());
     }

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 /// The kinds that carry the conversation: the person's words, the agent's,
 /// and another agent's words to it (`from`, from the Libri core's log and
-/// Libri's worker logs).
+/// from Libri's chats and worker logs).
 /// Tool calls and their output, and a child's report that its turn ended,
 /// are indexed too but shown apart.
 pub const CONVERSATION: [&str; 3] = ["user", "talk", "from"];
