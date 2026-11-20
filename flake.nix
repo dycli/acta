@@ -4,10 +4,9 @@
 {
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    # The Libri core, whose log hippo2 reads, for checks.core-log alone. The
-    # ref names the core's branch; it becomes main once that branch is merged.
+    # The Libri core, whose log hippo2 reads, for checks.core-log alone.
     libri = {
-      url = "git+https://github.com/dycli/libri?ref=core-skeleton";
+      url = "git+https://github.com/dycli/libri";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
