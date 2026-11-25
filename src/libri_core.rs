@@ -62,7 +62,6 @@ pub enum Event {
 }
 
 impl Core {
-    #[cfg(test)]
     pub fn new(socket: PathBuf, token: String) -> Core {
         Core { socket, token }
     }
@@ -91,11 +90,26 @@ impl Core {
         Ok(out)
     }
 
+    /// A session's `labels.memory` from the core itself (`GET /v1/sessions/{id}`),
+    /// with a short timeout so an unreachable core does not stall startup.
+    pub fn session_memory(&self, id: &str) -> Option<String> {
+        let body = self.get_with_timeout(&format!("/v1/sessions/{}", escape(id)), Duration::from_secs(2)).ok()?;
+        let value: Value = serde_json::from_slice(&body).ok()?;
+        let record = value.get("session").unwrap_or(&value);
+        memory_label(record)
+    }
+
     /// A GET on the socket, as HTTP/1.1 with the connection closed after it.
     fn get(&self, path: &str) -> Result<Vec<u8>, String> {
+        self.get_with_timeout(path, Duration::from_secs(30))
+    }
+
+    fn get_with_timeout(&self, path: &str, timeout: Duration) -> Result<Vec<u8>, String> {
         let mut stream = UnixStream::connect(&self.socket).map_err(|e| format!("{}: {e}", self.socket.display()))?;
-        stream.set_read_timeout(Some(Duration::from_secs(30))).map_err(|e| e.to_string())?;
-        write!(stream, "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n", self.token).map_err(|e| e.to_string())?;
+        stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
+        stream.set_write_timeout(Some(timeout)).map_err(|e| e.to_string())?;
+        let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n", self.token);
+        stream.write_all(request.as_bytes()).map_err(|e| e.to_string())?;
         let mut reader = BufReader::new(stream);
         let mut status = String::new();
         reader.read_line(&mut status).map_err(|e| e.to_string())?;
@@ -157,16 +171,19 @@ fn escape(value: &str) -> String {
     value.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-fn session(record: &Value) -> Option<Session> {
-    let memory = record["labels"]["memory"]
+fn memory_label(record: &Value) -> Option<String> {
+    record["labels"]["memory"]
         .as_str()
         .map(|m| m.trim().to_lowercase())
-        .filter(|m| crate::store::valid_name(m));
+        .filter(|m| crate::store::valid_name(m))
+}
+
+fn session(record: &Value) -> Option<Session> {
     Some(Session {
         handle: record["handle"].as_str().map(str::to_owned),
         ephemeral: record["ephemeral"].as_bool().unwrap_or(false),
         cwd: record["cwd"].as_str()?.to_owned(),
-        memory,
+        memory: memory_label(record),
     })
 }
 

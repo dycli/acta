@@ -8,7 +8,9 @@
 //! Every message files to the memory its session is routed to: main until the
 //! session calls memory_use, or, for a Libri core session with a `memory` label
 //! or a session run in a folder the host routes to a memory
-//! (HIPPO2_DIRECTORY_MEMORIES), that memory from its first message.
+//! (HIPPO2_DIRECTORY_MEMORIES), that memory from its first message. Changing a
+//! session's `memory` label after its first item is ignored; `memory_use` is
+//! the way to switch.
 //! A route is an assignment event like memory_use's, so a later memory_use
 //! still switches the session, and a rescan files nothing back into main.
 //! Offsets, cursors and memory assignments live in
@@ -767,8 +769,15 @@ mod store_tests {
             let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
             std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut buf = [0u8; 4096];
-                let _ = std::io::Read::read(&mut stream, &mut buf);
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = std::io::Read::read(&mut stream, &mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                }
                 let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
                 let _ = stream.write_all(resp.as_bytes());
             })

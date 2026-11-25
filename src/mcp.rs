@@ -139,6 +139,7 @@ fn core_session_memory(c: &rusqlite::Connection, session: &str) -> Option<String
 fn resumed_memory_from(
     state_db: &std::path::Path,
     libri_session: Option<&str>,
+    libri_core: Option<&crate::libri_core::Core>,
     claude_session: Option<&str>,
 ) -> Option<String> {
     let libri_session = libri_session.filter(|s| !s.is_empty());
@@ -146,30 +147,43 @@ fn resumed_memory_from(
     if libri_session.is_none() && claude_session.is_none() {
         return None;
     }
-    let c = rusqlite::Connection::open_with_flags(
+    let db = rusqlite::Connection::open_with_flags(
         state_db,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
-    .ok()?;
+    .ok();
     if let Some(session) = libri_session
-        && let Some(m) = latest_assignment(&c, session).or_else(|| core_session_memory(&c, session))
+        && let Some(m) = db
+            .as_ref()
+            .and_then(|c| latest_assignment(c, session))
+            .or_else(|| libri_core.and_then(|core| core.session_memory(session)))
+            .or_else(|| db.as_ref().and_then(|c| core_session_memory(c, session)))
     {
         return Some(m);
     }
     if let Some(session) = claude_session {
-        return latest_assignment(&c, session);
+        return db.as_ref().and_then(|c| latest_assignment(c, session));
     }
     None
 }
 
-/// The memory a session belongs to, from state.db: for a Libri core session
-/// (LIBRI_SESSION), its latest assignment event if any, else the memory label
-/// on its core_sessions record; otherwise a resumed Claude Code session's
-/// latest assignment (CLAUDE_CODE_SESSION_ID).
+/// The memory a session belongs to: for a Libri core session (LIBRI_SESSION),
+/// its latest assignment event in state.db if any, else `labels.memory` from
+/// the live core (`GET /v1/sessions/{id}` when LIBRI_SOCKET and LIBRI_TOKEN
+/// are set), else its `core_sessions.memory` row in state.db; otherwise a
+/// resumed Claude Code session's latest assignment (CLAUDE_CODE_SESSION_ID).
 fn resumed_memory() -> Option<String> {
     let libri = std::env::var("LIBRI_SESSION").ok();
+    let core = match (std::env::var_os("LIBRI_SOCKET"), std::env::var("LIBRI_TOKEN")) {
+        (Some(socket), Ok(token)) => {
+            let token = token.trim();
+            (!socket.is_empty() && !token.is_empty())
+                .then(|| crate::libri_core::Core::new(std::path::PathBuf::from(socket), token.to_owned()))
+        }
+        _ => None,
+    };
     let claude = std::env::var("CLAUDE_CODE_SESSION_ID").ok();
-    resumed_memory_from(&store::home().join("state.db"), libri.as_deref(), claude.as_deref())
+    resumed_memory_from(&store::home().join("state.db"), libri.as_deref(), core.as_ref(), claude.as_deref())
 }
 
 fn starting_memory_with(named: Option<&str>, resumed: impl FnOnce() -> Option<String>) -> String {
@@ -259,25 +273,25 @@ mod tests {
         drop(c);
 
         // LIBRI_SESSION hits core_sessions.memory when no assignment exists.
-        assert_eq!(resumed_memory_from(&db, Some("ses_tutor"), None).as_deref(), Some("tutor"));
+        assert_eq!(resumed_memory_from(&db, Some("ses_tutor"), None, None).as_deref(), Some("tutor"));
         assert_eq!(
-            starting_memory_with(None, || resumed_memory_from(&db, Some("ses_tutor"), None)),
+            starting_memory_with(None, || resumed_memory_from(&db, Some("ses_tutor"), None, None)),
             "tutor"
         );
         // HIPPO2_MEMORY overrides LIBRI_SESSION.
         assert_eq!(
-            starting_memory_with(Some("Jobs"), || resumed_memory_from(&db, Some("ses_tutor"), None)),
+            starting_memory_with(Some("Jobs"), || resumed_memory_from(&db, Some("ses_tutor"), None, None)),
             "jobs"
         );
         // Invalid or null core_sessions.memory is ignored and falls back to CLAUDE_CODE_SESSION_ID or main.
-        assert_eq!(resumed_memory_from(&db, Some("ses_bad"), None), None);
-        assert_eq!(resumed_memory_from(&db, Some("ses_none"), None), None);
+        assert_eq!(resumed_memory_from(&db, Some("ses_bad"), None, None), None);
+        assert_eq!(resumed_memory_from(&db, Some("ses_none"), None, None), None);
         assert_eq!(
-            resumed_memory_from(&db, Some("ses_none"), Some("claude_1")).as_deref(),
+            resumed_memory_from(&db, Some("ses_none"), None, Some("claude_1")).as_deref(),
             Some("jobs")
         );
         assert_eq!(
-            starting_memory_with(None, || resumed_memory_from(&db, Some("ses_none"), None)),
+            starting_memory_with(None, || resumed_memory_from(&db, Some("ses_none"), None, None)),
             "main"
         );
 
@@ -294,14 +308,14 @@ mod tests {
         )
         .unwrap();
         drop(c);
-        assert_eq!(resumed_memory_from(&db, Some("ses_tutor"), Some("claude_1")).as_deref(), Some("main"));
+        assert_eq!(resumed_memory_from(&db, Some("ses_tutor"), None, Some("claude_1")).as_deref(), Some("main"));
         assert_eq!(
-            starting_memory_with(None, || resumed_memory_from(&db, Some("ses_tutor"), Some("claude_1"))),
+            starting_memory_with(None, || resumed_memory_from(&db, Some("ses_tutor"), None, Some("claude_1"))),
             "main"
         );
 
         // CLAUDE_CODE_SESSION_ID alone still resolves from assignments.
-        assert_eq!(resumed_memory_from(&db, None, Some("claude_1")).as_deref(), Some("jobs"));
+        assert_eq!(resumed_memory_from(&db, None, None, Some("claude_1")).as_deref(), Some("jobs"));
         // Older state.db without core_sessions.memory fails over gracefully.
         let legacy_db = dir.join("legacy.db");
         let c = Connection::open(&legacy_db).unwrap();
@@ -312,7 +326,89 @@ mod tests {
         )
         .unwrap();
         drop(c);
-        assert_eq!(resumed_memory_from(&legacy_db, Some("ses_old"), None), None);
+        assert_eq!(resumed_memory_from(&legacy_db, Some("ses_old"), None, None), None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn resolves_live_core_session_memory_before_core_sessions_row_exists() {
+        use std::io::Read;
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("hippo2-mcp-core-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("c.sock");
+        let db = dir.join("state.db");
+        let serve_once = |socket: &std::path::Path, body: String| {
+            let _ = std::fs::remove_file(socket);
+            let listener = UnixListener::bind(socket).unwrap();
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let req = String::from_utf8_lossy(&raw).into_owned();
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                let _ = stream.write_all(resp.as_bytes());
+                req
+            })
+        };
+
+        let core = crate::libri_core::Core::new(sock.clone(), "secret-tok".into());
+        let body = r#"{"session":{"id":"ses_1","cwd":"/w","labels":{"memory":"tutor"}},"cursor":"0001"}"#.to_owned();
+
+        // Even before state.db exists, live core GET /v1/sessions/{id} resolves labels.memory.
+        let server = serve_once(&sock, body.clone());
+        assert_eq!(
+            starting_memory_with(None, || resumed_memory_from(&db, Some("ses_1"), Some(&core), None)),
+            "tutor"
+        );
+        let req = server.join().unwrap();
+        assert!(req.starts_with("GET /v1/sessions/ses_1 HTTP/1.1\r\n"));
+        assert!(req.contains("Authorization: Bearer secret-tok\r\n"));
+
+        // With state.db present but no core_sessions row yet, live core still resolves labels.memory.
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch(crate::ingest::STATE_SCHEMA).unwrap();
+        drop(c);
+        let server = serve_once(&sock, body);
+        assert_eq!(resumed_memory_from(&db, Some("ses_1"), Some(&core), None).as_deref(), Some("tutor"));
+        server.join().unwrap();
+
+        // Unreachable core socket falls back to core_sessions.memory in state.db.
+        let unreachable = crate::libri_core::Core::new(dir.join("missing.sock"), "secret-tok".into());
+        let c = Connection::open(&db).unwrap();
+        c.execute(
+            "insert into core_sessions(id, handle, ephemeral, cwd, memory) values(?,?,?,?,?)",
+            params!["ses_fb", "h1", 0, "/w", "jobs"],
+        )
+        .unwrap();
+        drop(c);
+        assert_eq!(
+            resumed_memory_from(&db, Some("ses_fb"), Some(&unreachable), None).as_deref(),
+            Some("jobs")
+        );
+
+        // An existing assignment for LIBRI_SESSION takes precedence over the live core label.
+        let c = Connection::open(&db).unwrap();
+        c.execute(
+            "insert into assignments values(?,?,?,?,?,?)",
+            params!["u1", "box", "libri-core", "ses_1", "main", "2026-11-18T12:00:05"],
+        )
+        .unwrap();
+        drop(c);
+        assert_eq!(
+            starting_memory_with(None, || resumed_memory_from(&db, Some("ses_1"), Some(&unreachable), None)),
+            "main"
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
