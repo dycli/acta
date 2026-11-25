@@ -47,6 +47,7 @@ pub struct Session {
     pub handle: Option<String>,
     pub ephemeral: bool,
     pub cwd: String,
+    pub memory: Option<String>,
 }
 
 /// What one event means to hippo2.
@@ -61,6 +62,11 @@ pub enum Event {
 }
 
 impl Core {
+    #[cfg(test)]
+    pub fn new(socket: PathBuf, token: String) -> Core {
+        Core { socket, token }
+    }
+
     /// The core this host's settings name, or None where hippo2 has no token
     /// for one.
     pub fn discover() -> Option<Core> {
@@ -152,10 +158,15 @@ fn escape(value: &str) -> String {
 }
 
 fn session(record: &Value) -> Option<Session> {
+    let memory = record["labels"]["memory"]
+        .as_str()
+        .map(|m| m.trim().to_lowercase())
+        .filter(|m| crate::store::valid_name(m));
     Some(Session {
         handle: record["handle"].as_str().map(str::to_owned),
         ephemeral: record["ephemeral"].as_bool().unwrap_or(false),
         cwd: record["cwd"].as_str()?.to_owned(),
+        memory,
     })
 }
 
@@ -259,11 +270,46 @@ mod tests {
         let created = json!({"cursor": "000000000001", "at": "2026-11-18T12:00:00.000Z", "session": "ses_1", "type": "session.created",
             "record": {"id": "ses_1", "cwd": "/w", "handle": null, "ephemeral": true}});
         let Some(Event::Session(id, s)) = meaning(&created) else { panic!() };
-        assert_eq!((id.as_str(), s), ("ses_1", Session { handle: None, ephemeral: true, cwd: "/w".into() }));
+        assert_eq!(
+            (id.as_str(), s),
+            (
+                "ses_1",
+                Session {
+                    handle: None,
+                    ephemeral: true,
+                    cwd: "/w".into(),
+                    memory: None
+                }
+            )
+        );
         let done = json!({"cursor": "2", "at": "2026-11-18T12:00:03.120Z", "session": "ses_1", "turn": "trn_1", "type": "item.completed", "item": {"id": "itm_1"}});
         let Some(Event::Item { date, .. }) = meaning(&done) else { panic!() };
         assert_eq!(date, "2026-11-18T12:00:03");
         assert!(meaning(&json!({"cursor": "3", "at": "t", "type": "turn.completed"})).is_none());
         assert!(matches!(meaning(&json!({"cursor": "4", "at": "t", "type": "gap"})), Some(Event::Gap(_))));
+    }
+
+    #[test]
+    fn reads_session_memory_label() {
+        let parse = |record: Value| session(&record).unwrap().memory;
+        assert_eq!(parse(json!({"id": "ses_1", "cwd": "/w", "labels": {"memory": "tutor"}})).as_deref(), Some("tutor"));
+        assert_eq!(parse(json!({"id": "ses_1", "cwd": "/w", "labels": {"memory": "  Jobs-2 "}})).as_deref(), Some("jobs-2"));
+        assert_eq!(parse(json!({"id": "ses_1", "cwd": "/w", "labels": {"memory": "bad_name"}})), None);
+        assert_eq!(parse(json!({"id": "ses_1", "cwd": "/w", "labels": {"memory": "../etc"}})), None);
+        assert_eq!(parse(json!({"id": "ses_1", "cwd": "/w", "labels": {"memory": "   "}})), None);
+        assert_eq!(parse(json!({"id": "ses_1", "cwd": "/w", "labels": {"memory": 123}})), None);
+        assert_eq!(parse(json!({"id": "ses_1", "cwd": "/w", "labels": {}})), None);
+        assert_eq!(parse(json!({"id": "ses_1", "cwd": "/w"})), None);
+
+        let updated = json!({
+            "cursor": "5",
+            "at": "2026-11-18T12:00:05.000Z",
+            "session": "ses_1",
+            "type": "session.updated",
+            "record": {"id": "ses_1", "cwd": "/w", "handle": "h1", "ephemeral": false, "labels": {"memory": "Tutor"}}
+        });
+        let Some(Event::Session(id, s)) = meaning(&updated) else { panic!() };
+        assert_eq!(id, "ses_1");
+        assert_eq!(s.memory.as_deref(), Some("tutor"));
     }
 }

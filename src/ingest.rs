@@ -6,8 +6,9 @@
 //! and the Libri core's log past the cursor of its last event (libri_core.rs).
 //!
 //! Every message files to the memory its session is routed to: main until the
-//! session calls memory_use, or, for a session run in a folder the host routes
-//! to a memory (HIPPO2_DIRECTORY_MEMORIES), that memory from its first message.
+//! session calls memory_use, or, for a Libri core session with a `memory` label
+//! or a session run in a folder the host routes to a memory
+//! (HIPPO2_DIRECTORY_MEMORIES), that memory from its first message.
 //! A route is an assignment event like memory_use's, so a later memory_use
 //! still switches the session, and a rescan files nothing back into main.
 //! Offsets, cursors and memory assignments live in
@@ -158,7 +159,7 @@ pragma journal_mode=wal;
 create table if not exists files(path text primary key, pos integer not null, head blob not null default x'');
 create table if not exists assignments(uid text primary key, host text not null, harness text not null, session text not null, memory text not null, date text not null);
 create table if not exists moves(uid text primary key, session text not null, source text not null, from_id integer not null, to_id integer not null, target text not null, date text not null, done integer not null default 0);
-create table if not exists core_sessions(id text primary key, handle text, ephemeral integer not null, cwd text not null);
+create table if not exists core_sessions(id text primary key, handle text, ephemeral integer not null, cwd text not null, memory text);
 create table if not exists core_cursors(socket text primary key, cursor text not null);
 ";
 
@@ -168,6 +169,15 @@ impl Ingest {
         let state = Connection::open(store::home().join("state.db"))?;
         state.busy_timeout(std::time::Duration::from_secs(10))?;
         state.execute_batch(STATE_SCHEMA)?;
+        let has_memory = state
+            .prepare("pragma table_info(core_sessions)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .iter()
+            .any(|name| name == "memory");
+        if !has_memory {
+            state.execute("alter table core_sessions add column memory text", [])?;
+        }
         // As for the memories: in WAL mode a power cut loses at most the last
         // commits, which the next pass reads again. FULL would fsync once per file.
         state.execute_batch("pragma synchronous=normal")?;
@@ -182,8 +192,18 @@ impl Ingest {
         let rules = directory_rules(&std::env::var("HIPPO2_DIRECTORY_MEMORIES").unwrap_or_default())
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(format!("HIPPO2_DIRECTORY_MEMORIES: {e}").into()))?;
         let core: HashMap<String, crate::libri_core::Session> = state
-            .prepare("select id, handle, ephemeral, cwd from core_sessions")?
-            .query_map([], |r| Ok((r.get(0)?, crate::libri_core::Session { handle: r.get(1)?, ephemeral: r.get(2)?, cwd: r.get(3)? })))?
+            .prepare("select id, handle, ephemeral, cwd, memory from core_sessions")?
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    crate::libri_core::Session {
+                        handle: r.get(1)?,
+                        ephemeral: r.get(2)?,
+                        cwd: r.get(3)?,
+                        memory: r.get(4)?,
+                    },
+                ))
+            })?
             .collect::<Result<_, _>>()?;
         let handles = core.values().filter_map(|s| s.handle.clone()).collect();
         let cursors = state
@@ -278,7 +298,10 @@ impl Ingest {
             )?;
         }
         for (id, s) in self.core_read.drain(..) {
-            tx.execute("insert or replace into core_sessions values(?,?,?,?)", params![id, s.handle, s.ephemeral, s.cwd])?;
+            tx.execute(
+                "insert or replace into core_sessions(id, handle, ephemeral, cwd, memory) values(?,?,?,?,?)",
+                params![id, s.handle, s.ephemeral, s.cwd, s.memory],
+            )?;
         }
         tx.commit()?;
         self.apply_moves()
@@ -359,6 +382,11 @@ impl Ingest {
                         crate::libri_core::records(&session, &date, &item, &mut records);
                         for mut r in records.drain(..) {
                             r.directory = Some(known.cwd.clone());
+                            if !r.route.as_deref().is_some_and(store::valid_name)
+                                && !self.routes.contains_key(&session)
+                            {
+                                r.route = known.memory.clone();
+                            }
                             if self.file(r)? {
                                 done.messages += 1;
                             }
@@ -729,6 +757,97 @@ mod store_tests {
         let main_now = rows("main").len();
         assert_eq!(ing.pass(&src).unwrap().messages, 0);
         assert_eq!(rows("main").len(), main_now);
+
+        // A libri-core session with labels.memory files into that memory from turn 1
+        // (taking precedence over directory rules), preserves the assignment across
+        // reopen, lets memory_use switch it later, and picks up labels.memory added by
+        // session.updated before the first turn.
+        let serve_core = |socket: &Path, body: String| {
+            let _ = std::fs::remove_file(socket);
+            let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                let _ = stream.write_all(resp.as_bytes());
+            })
+        };
+        let core_sock = dir.join("c.sock");
+        let core_src = Source::Core(crate::libri_core::Core::new(core_sock.clone(), "tok".into()));
+        ing.rules = directory_rules("/tmp=trial").unwrap();
+        let tutor_before = rows("tutor").len();
+        let trial_before = rows("trial").len();
+        let main_before = rows("main").len();
+        let page1 = [
+            r#"{"cursor":"1","at":"2026-11-18T12:00:00.000Z","session":"ses_t","type":"session.created","record":{"id":"ses_t","cwd":"/tmp","handle":"h_t","ephemeral":false,"labels":{"memory":"tutor"}}}"#,
+            r#"{"cursor":"2","at":"2026-11-18T12:00:01.000Z","session":"ses_t","type":"item.completed","item":{"id":"itm_t1","kind":"message","role":"user","text":"first tutor turn","origin":{"kind":"owner"}}}"#,
+            r#"{"cursor":"3","at":"2026-11-18T12:00:02.000Z","session":"ses_u","type":"session.created","record":{"id":"ses_u","cwd":"/tmp","handle":"h_u","ephemeral":false}}"#,
+            r#"{"cursor":"4","at":"2026-11-18T12:00:03.000Z","session":"ses_u","type":"session.updated","record":{"id":"ses_u","cwd":"/tmp","handle":"h_u","ephemeral":false,"labels":{"memory":"jobs"}}}"#,
+            r#"{"cursor":"5","at":"2026-11-18T12:00:04.000Z","session":"ses_u","type":"item.completed","item":{"id":"itm_u1","kind":"message","role":"user","text":"first jobs turn","origin":{"kind":"owner"}}}"#,
+        ]
+        .join("\n")
+            + "\n";
+        let server = serve_core(&core_sock, page1);
+        assert_eq!(ing.pass(&core_src).unwrap().messages, 2);
+        server.join().unwrap();
+        assert_eq!(rows("tutor").len(), tutor_before + 1);
+        assert_eq!(rows("tutor").last().unwrap().1, "first tutor turn");
+        assert_eq!(rows("jobs").iter().map(|r| r.1.as_str()).collect::<Vec<_>>(), ["first jobs turn"]);
+        assert_eq!(rows("trial").len(), trial_before);
+        assert_eq!(rows("main").len(), main_before);
+
+        // Across reopen, ses_t stays in tutor, and memory_use("main") switches it cleanly.
+        drop(ing);
+        let mut ing = Ingest::open().unwrap();
+        assert_eq!(ing.core["ses_t"].memory.as_deref(), Some("tutor"));
+        assert_eq!(ing.core["ses_u"].memory.as_deref(), Some("jobs"));
+        let page2 = [
+            r#"{"cursor":"6","at":"2026-11-18T12:00:05.000Z","session":"ses_t","type":"item.completed","item":{"id":"itm_t2","kind":"message","role":"user","text":"second tutor turn","origin":{"kind":"owner"}}}"#,
+            r#"{"cursor":"7","at":"2026-11-18T12:00:06.000Z","session":"ses_t","type":"item.completed","item":{"id":"itm_t3","kind":"tool_call","name":"mcp__hippo2__memory_use","input":{"name":"main"},"output":"ok","status":"completed"}}"#,
+            r#"{"cursor":"8","at":"2026-11-18T12:00:07.000Z","session":"ses_t","type":"item.completed","item":{"id":"itm_t4","kind":"message","role":"user","text":"now in main","origin":{"kind":"owner"}}}"#,
+        ]
+        .join("\n")
+            + "\n";
+        let server = serve_core(&core_sock, page2);
+        assert_eq!(ing.pass(&core_src).unwrap().messages, 4);
+        server.join().unwrap();
+        assert_eq!(rows("tutor").len(), tutor_before + 2);
+        assert_eq!(rows("tutor").last().unwrap().1, "second tutor turn");
+        assert_eq!(rows("main").last().unwrap().1, "now in main");
+
+        // An existing state.db without the core_sessions.memory column migrates cleanly on Ingest::open().
+        drop(ing);
+        let legacy_home = dir.join("home-legacy");
+        std::fs::create_dir_all(&legacy_home).unwrap();
+        let legacy_db = Connection::open(legacy_home.join("state.db")).unwrap();
+        legacy_db
+            .execute_batch(
+                "create table core_sessions(id text primary key, handle text, ephemeral integer not null, cwd text not null);
+                 insert into core_sessions values('ses_old', 'h_old', 0, '/w');",
+            )
+            .unwrap();
+        drop(legacy_db);
+        // SAFETY: the only test that reads HIPPO2_HOME.
+        unsafe { std::env::set_var("HIPPO2_HOME", &legacy_home) };
+        let mut migrated = Ingest::open().unwrap();
+        assert_eq!(migrated.core["ses_old"].memory, None);
+        migrated.core_session(
+            "ses_new".into(),
+            crate::libri_core::Session {
+                handle: Some("h_new".into()),
+                ephemeral: false,
+                cwd: "/w".into(),
+                memory: Some("tutor".into()),
+            },
+        );
+        migrated.finish().unwrap();
+        drop(migrated);
+        let reopened = Ingest::open().unwrap();
+        assert_eq!(reopened.core["ses_old"].memory, None);
+        assert_eq!(reopened.core["ses_new"].memory.as_deref(), Some("tutor"));
+        drop(reopened);
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

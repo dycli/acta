@@ -116,22 +116,76 @@ fn check_move(memory: &str, a: &Value) -> Result<String, String> {
     Ok(format!("{n} messages ({from_id} to {to_id}) move from '{memory}' to '{to}' once this call is filed, within seconds. They get new ids there."))
 }
 
-/// The memory a resumed session was last switched to, from the daemon's
-/// assignment events. Claude Code tells its MCP servers the session id in
-/// CLAUDE_CODE_SESSION_ID; other harnesses start in main until they call
-/// memory_use.
+fn latest_assignment(c: &rusqlite::Connection, session: &str) -> Option<String> {
+    c.query_row(
+        "select memory from assignments where session=? order by date desc, rowid desc limit 1",
+        [session],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+    .filter(|m| store::valid_name(m))
+}
+
+fn core_session_memory(c: &rusqlite::Connection, session: &str) -> Option<String> {
+    c.query_row("select memory from core_sessions where id=?", [session], |r| {
+        r.get::<_, Option<String>>(0)
+    })
+    .ok()
+    .flatten()
+    .map(|m| m.trim().to_lowercase())
+    .filter(|m| store::valid_name(m))
+}
+
+fn resumed_memory_from(
+    state_db: &std::path::Path,
+    libri_session: Option<&str>,
+    claude_session: Option<&str>,
+) -> Option<String> {
+    let libri_session = libri_session.filter(|s| !s.is_empty());
+    let claude_session = claude_session.filter(|s| !s.is_empty());
+    if libri_session.is_none() && claude_session.is_none() {
+        return None;
+    }
+    let c = rusqlite::Connection::open_with_flags(
+        state_db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .ok()?;
+    if let Some(session) = libri_session
+        && let Some(m) = latest_assignment(&c, session).or_else(|| core_session_memory(&c, session))
+    {
+        return Some(m);
+    }
+    if let Some(session) = claude_session {
+        return latest_assignment(&c, session);
+    }
+    None
+}
+
+/// The memory a session belongs to, from state.db: for a Libri core session
+/// (LIBRI_SESSION), its latest assignment event if any, else the memory label
+/// on its core_sessions record; otherwise a resumed Claude Code session's
+/// latest assignment (CLAUDE_CODE_SESSION_ID).
 fn resumed_memory() -> Option<String> {
-    let session = std::env::var("CLAUDE_CODE_SESSION_ID").ok()?;
-    let c = rusqlite::Connection::open_with_flags(store::home().join("state.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-    c.query_row("select memory from assignments where session=? order by date desc, rowid desc limit 1", [session], |r| r.get(0)).ok()
+    let libri = std::env::var("LIBRI_SESSION").ok();
+    let claude = std::env::var("CLAUDE_CODE_SESSION_ID").ok();
+    resumed_memory_from(&store::home().join("state.db"), libri.as_deref(), claude.as_deref())
+}
+
+fn starting_memory_with(named: Option<&str>, resumed: impl FnOnce() -> Option<String>) -> String {
+    named
+        .map(|m| m.trim().to_lowercase())
+        .filter(|m| store::valid_name(m))
+        .or_else(resumed)
+        .unwrap_or_else(|| crate::ingest::DEFAULT_MEMORY.to_owned())
 }
 
 /// The memory a host that runs the harness names for it (HIPPO2_MEMORY: Libri
-/// sets it for a named memory's chat and workers), else the one a resumed
-/// session last switched to, else main.
+/// sets it for a named memory's chat and workers), else the one a resumed or
+/// labelled session belongs to, else main.
 fn starting_memory() -> String {
-    let named = std::env::var("HIPPO2_MEMORY").ok().map(|m| m.trim().to_lowercase()).filter(|m| store::valid_name(m));
-    named.or_else(resumed_memory).unwrap_or_else(|| crate::ingest::DEFAULT_MEMORY.to_owned())
+    let named = std::env::var("HIPPO2_MEMORY").ok();
+    starting_memory_with(named.as_deref(), resumed_memory)
 }
 
 pub fn serve() -> std::io::Result<()> {
@@ -167,4 +221,99 @@ pub fn serve() -> std::io::Result<()> {
         out.flush()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::{Connection, params};
+
+    #[test]
+    fn resolves_starting_and_resumed_memory_from_core_sessions_and_assignments() {
+        let dir = std::env::temp_dir().join(format!("hippo2-test-mcp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("state.db");
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch(crate::ingest::STATE_SCHEMA).unwrap();
+        c.execute(
+            "insert into core_sessions(id, handle, ephemeral, cwd, memory) values(?,?,?,?,?)",
+            params!["ses_tutor", "h1", 0, "/w", "tutor"],
+        )
+        .unwrap();
+        c.execute(
+            "insert into core_sessions(id, handle, ephemeral, cwd, memory) values(?,?,?,?,?)",
+            params!["ses_bad", "h2", 0, "/w", "bad_name"],
+        )
+        .unwrap();
+        c.execute(
+            "insert into core_sessions(id, handle, ephemeral, cwd, memory) values(?,?,?,?,?)",
+            params!["ses_none", "h3", 0, "/w", Option::<String>::None],
+        )
+        .unwrap();
+        c.execute(
+            "insert into assignments values(?,?,?,?,?,?)",
+            params!["u1", "box", "claude-code", "claude_1", "jobs", "2026-11-18T12:00:00"],
+        )
+        .unwrap();
+        drop(c);
+
+        // LIBRI_SESSION hits core_sessions.memory when no assignment exists.
+        assert_eq!(resumed_memory_from(&db, Some("ses_tutor"), None).as_deref(), Some("tutor"));
+        assert_eq!(
+            starting_memory_with(None, || resumed_memory_from(&db, Some("ses_tutor"), None)),
+            "tutor"
+        );
+        // HIPPO2_MEMORY overrides LIBRI_SESSION.
+        assert_eq!(
+            starting_memory_with(Some("Jobs"), || resumed_memory_from(&db, Some("ses_tutor"), None)),
+            "jobs"
+        );
+        // Invalid or null core_sessions.memory is ignored and falls back to CLAUDE_CODE_SESSION_ID or main.
+        assert_eq!(resumed_memory_from(&db, Some("ses_bad"), None), None);
+        assert_eq!(resumed_memory_from(&db, Some("ses_none"), None), None);
+        assert_eq!(
+            resumed_memory_from(&db, Some("ses_none"), Some("claude_1")).as_deref(),
+            Some("jobs")
+        );
+        assert_eq!(
+            starting_memory_with(None, || resumed_memory_from(&db, Some("ses_none"), None)),
+            "main"
+        );
+
+        // An assignment for LIBRI_SESSION overrides core_sessions.memory.
+        let c = Connection::open(&db).unwrap();
+        c.execute(
+            "insert into assignments values(?,?,?,?,?,?)",
+            params!["u2", "box", "libri-core", "ses_tutor", "tutor", "2026-11-18T12:00:01"],
+        )
+        .unwrap();
+        c.execute(
+            "insert into assignments values(?,?,?,?,?,?)",
+            params!["u3", "box", "libri-core", "ses_tutor", "main", "2026-11-18T12:00:02"],
+        )
+        .unwrap();
+        drop(c);
+        assert_eq!(resumed_memory_from(&db, Some("ses_tutor"), Some("claude_1")).as_deref(), Some("main"));
+        assert_eq!(
+            starting_memory_with(None, || resumed_memory_from(&db, Some("ses_tutor"), Some("claude_1"))),
+            "main"
+        );
+
+        // CLAUDE_CODE_SESSION_ID alone still resolves from assignments.
+        assert_eq!(resumed_memory_from(&db, None, Some("claude_1")).as_deref(), Some("jobs"));
+        // Older state.db without core_sessions.memory fails over gracefully.
+        let legacy_db = dir.join("legacy.db");
+        let c = Connection::open(&legacy_db).unwrap();
+        c.execute_batch(
+            "create table assignments(uid text primary key, host text not null, harness text not null, session text not null, memory text not null, date text not null);
+             create table core_sessions(id text primary key, handle text, ephemeral integer not null, cwd text not null);
+             insert into core_sessions values('ses_old', 'h0', 0, '/w');",
+        )
+        .unwrap();
+        drop(c);
+        assert_eq!(resumed_memory_from(&legacy_db, Some("ses_old"), None), None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
