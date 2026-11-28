@@ -151,7 +151,10 @@ fn resumed_memory_from(
         state_db,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
-    .ok();
+    .ok()
+    .inspect(|c| {
+        let _ = c.busy_timeout(std::time::Duration::from_secs(2));
+    });
     if let Some(session) = libri_session
         && let Some(m) = db
             .as_ref()
