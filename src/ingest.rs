@@ -309,6 +309,13 @@ impl Ingest {
         self.apply_moves()
     }
 
+    /// Roll back any open write transactions across all cached memory writers.
+    fn rollback_writers(&mut self) {
+        for w in self.writers.values_mut() {
+            let _ = w.rollback();
+        }
+    }
+
     /// Carry out the moves not yet done. A move copies the range into the
     /// target memory and marks it moved out of the source; neither memory's
     /// message rows are changed or deleted.
@@ -362,19 +369,31 @@ impl Ingest {
             };
             let Some(last) = events.last().map(|(cursor, _)| cursor.clone()) else { return Ok(done) };
             let full = events.len() >= crate::libri_core::PAGE;
+            // Validate every item's session before mutating writers or in-memory
+            // state so stopping on an unknown session never leaves partial writes
+            // or uncommitted SQLite transactions behind.
+            let mut seen_sessions = HashSet::new();
+            for (_, event) in &events {
+                match event {
+                    Some(Event::Session(id, _)) => {
+                        seen_sessions.insert(id.as_str());
+                    }
+                    Some(Event::Item { session, .. })
+                        if !self.core.contains_key(session) && !seen_sessions.contains(session.as_str()) =>
+                    {
+                        self.failed(&key, format!("an item of {session}, whose record the log never gave: reading stops here"));
+                        return Ok(done);
+                    }
+                    _ => {}
+                }
+            }
             let mut records = Vec::new();
             for (_, event) in events {
                 match event {
                     Some(Event::Session(id, session)) => self.core_session(id, session),
                     Some(Event::Item { session, date, item }) => {
-                        // The core keeps every event of a session while it
-                        // keeps the session, so its record came first. One
-                        // missing would leave unknown whether the session is
-                        // ephemeral: the reader stops at the item, its cursor
-                        // kept, rather than file it. Retention in the core,
-                        // with `gap`, is what would make this a case to read
-                        // the record for.
                         let Some(known) = self.core.get(&session).cloned() else {
+                            self.rollback_writers();
                             self.failed(&key, format!("an item of {session}, whose record the log never gave: reading stops here"));
                             return Ok(done);
                         };
@@ -824,6 +843,46 @@ mod store_tests {
         assert_eq!(rows("tutor").len(), tutor_before + 2);
         assert_eq!(rows("tutor").last().unwrap().1, "second tutor turn");
         assert_eq!(rows("main").last().unwrap().1, "now in main");
+
+        // A page containing a valid event followed by an unknown-session item stops
+        // cleanly without partial writes, leaked state, or an uncommitted transaction.
+        let main_before_bad = rows("main").len();
+        let bad_page = [
+            r#"{"cursor":"9","at":"2026-11-18T12:00:08.000Z","session":"ses_t","type":"item.completed","item":{"id":"itm_t5","kind":"message","role":"user","text":"must not leak","origin":{"kind":"owner"}}}"#,
+            r#"{"cursor":"10","at":"2026-11-18T12:00:09.000Z","session":"ses_missing","type":"item.completed","item":{"id":"itm_m1","kind":"message","role":"user","text":"unknown session","origin":{"kind":"owner"}}}"#,
+        ]
+        .join("\n")
+            + "\n";
+        let server = serve_core(&core_sock, bad_page);
+        let pass = ing.pass(&core_src).unwrap();
+        server.join().unwrap();
+        assert_eq!((pass.files, pass.messages), (0, 0));
+        assert_eq!(ing.cursors.get(&core_sock).map(String::as_str), Some("8"));
+        assert!(ing.routed.is_empty());
+        assert!(ing.moves.is_empty());
+        assert!(ing.core_read.is_empty());
+        // Committing writers afterwards must not publish the aborted page's item.
+        ing.finish().unwrap();
+        assert_eq!(rows("main").len(), main_before_bad);
+
+        // Writer::rollback discards uncommitted rows while keeping the writer usable.
+        ing.writer("main")
+            .unwrap()
+            .add(
+                "h",
+                &Message {
+                    uid: "rb-1".into(),
+                    harness: "claude",
+                    session: "s-rb".into(),
+                    kind: "user",
+                    date: "2026-11-18T12:00:10.000Z".into(),
+                    text: "rolled back message".into(),
+                },
+            )
+            .unwrap();
+        ing.writer("main").unwrap().rollback().unwrap();
+        ing.writer("main").unwrap().commit().unwrap();
+        assert_eq!(rows("main").len(), main_before_bad);
 
         // An existing state.db without the core_sessions.memory column migrates cleanly on Ingest::open().
         drop(ing);

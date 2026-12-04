@@ -224,6 +224,12 @@ impl Writer {
         }
         self.c.execute_batch("commit; begin")
     }
+
+    /// Discard everything added since the last commit and open a fresh transaction.
+    pub fn rollback(&mut self) -> rusqlite::Result<()> {
+        self.words.clear();
+        self.c.execute_batch("rollback; begin")
+    }
 }
 
 pub fn global_uid(host: &str, m: &Message) -> String {
