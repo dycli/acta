@@ -154,16 +154,25 @@ impl Core {
     }
 }
 
-/// The account's runtime folder: $XDG_RUNTIME_DIR, else its service
-/// manager's, /run/user/UID.
+/// The account's runtime folder: `$XDG_RUNTIME_DIR`, else `/run/user/UID` on
+/// Linux or `/tmp/run-UID` on other Unix systems (matching `libri-core`).
 fn runtime() -> Option<PathBuf> {
-    use std::os::unix::fs::MetadataExt;
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
         return Some(PathBuf::from(dir));
     }
-    // /proc/self is owned by the process's own user.
-    let uid = std::fs::metadata("/proc/self").ok()?.uid();
-    Some(PathBuf::from(format!("/run/user/{uid}")))
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid is a read-only POSIX syscall with no pointer arguments.
+    let uid = unsafe { geteuid() };
+    #[cfg(target_os = "linux")]
+    {
+        Some(PathBuf::from(format!("/run/user/{uid}")))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Some(PathBuf::from(format!("/tmp/run-{uid}")))
+    }
 }
 
 /// A query value with every byte outside the unreserved set escaped.

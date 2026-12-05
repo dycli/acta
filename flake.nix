@@ -21,6 +21,7 @@
       systems = [
         "x86_64-linux"
         "aarch64-linux"
+        "aarch64-darwin"
       ];
       each = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
       source = nixpkgs.lib.fileset.toSource {
@@ -89,6 +90,8 @@
             doCheck = false;
             installPhase = "touch $out";
           });
+        }
+        // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           # The single-instance configuration, with only the top-level options.
           module = (evaluate pkgs { services.hippo2 = single; }).config.system.build.toplevel;
           # Two instances, for bob and for grace, share nothing.
