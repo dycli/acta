@@ -134,7 +134,7 @@ impl Term {
             format!("({})", self.forms.iter().map(|x| x.0.as_str()).collect::<Vec<_>>().join(" OR "))
         };
         self.rx = Regex::new(&format!("(?i){}", self.forms.iter().map(|x| x.1.as_str()).collect::<Vec<_>>().join("|"))).unwrap();
-        self.df = c.query_row("select count(*) from f where f match ?", [&self.fts], |r| r.get(0))?;
+        self.df = c.query_row("select count(*) from f join p on p.id=f.rowid where f match ? and p.mid not in (select mid from moved)", [&self.fts], |r| r.get(0))?;
         Ok(())
     }
 
@@ -442,7 +442,9 @@ impl Memory<'_> {
         for x in notes {
             writeln!(o, "({x})").unwrap();
         }
-        let n_pass = self.c.query_row("select coalesce(max(id), 1) from p", [], |r| r.get(0))?;
+        let n_pass = self
+            .c
+            .query_row("select max(1, coalesce((select max(id) from p), 0) - (select count(*) from p where mid in (select mid from moved)))", [], |r| r.get(0))?;
         Ok((ts, days, lo, hi, only, n_pass))
     }
 
@@ -700,19 +702,24 @@ impl Memory<'_> {
             Ok(r) => r,
             Err(e) => return Ok(format!("not a regular expression ({e}); use recall for words\n")),
         };
-        let mut st = self.c.prepare("select i, kind, date, text from m where date>=? and date<? order by date desc, i desc")?;
-        let mut q = st.query(params![lo, hi])?;
+        let (sql, args) = if let Some(ref kinds) = only {
+            let sql = format!("select i, kind, date, text from m where date>=? and date<? and kind in ({}) order by date desc, i desc", in_list(kinds.len()));
+            let mut args: Vec<Sql> = vec![Sql::Text(lo), Sql::Text(hi)];
+            args.extend(kinds.iter().cloned().map(Sql::Text));
+            (sql, args)
+        } else {
+            ("select i, kind, date, text from m where date>=? and date<? order by date desc, i desc".to_owned(), vec![Sql::Text(lo), Sql::Text(hi)])
+        };
+        let mut st = self.c.prepare(&sql)?;
+        let mut q = st.query(params_from_iter(args))?;
         let (mut conv, mut tool) = (vec![], vec![]);
         let mut scanned = true;
         while let Some(row) = q.next()? {
-            if conv.len() >= n && tool.len() >= n {
+            if conv.len() >= n && (only.is_some() || tool.len() >= n) {
                 scanned = false;
                 break;
             }
             let k: String = row.get(1)?;
-            if only.as_ref().is_some_and(|o| !o.contains(&k)) {
-                continue;
-            }
             let is_conv = only.is_some() || CONVERSATION.contains(&k.as_str());
             if (is_conv && conv.len() >= n) || (!is_conv && tool.len() >= n) {
                 continue;
@@ -723,6 +730,12 @@ impl Memory<'_> {
                 let e = ceil(&t, m.end() + 250);
                 let line = format!("{} {k} {} | {}{}", row.get::<_, i64>(0)?, when(&row.get::<_, String>(2)?), if s > 0 { "…" } else { "" }, one_line(&t[s..e], 400));
                 if is_conv { conv.push(line) } else { tool.push(line) }
+                if conv.len() >= n && (only.is_some() || tool.len() >= n) {
+                    if q.next()?.is_some() {
+                        scanned = false;
+                    }
+                    break;
+                }
             }
         }
         let mut o = String::new();

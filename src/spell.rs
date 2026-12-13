@@ -50,7 +50,7 @@ fn sound(w: &str) -> String {
 }
 
 fn passages_matching(c: &Connection, word: &str) -> R<i64> {
-    c.query_row("select count(*) from f where f match ?", [format!("\"{word}\"")], |r| r.get(0))
+    c.query_row("select count(*) from f join p on p.id=f.rowid where f match ? and p.mid not in (select mid from moved)", [format!("\"{word}\"")], |r| r.get(0))
 }
 
 /// The chat's words closest in spelling to w that it uses far more than w.

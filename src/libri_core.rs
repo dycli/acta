@@ -36,6 +36,11 @@ pub const HARNESS: &str = "libri-core";
 /// Events read at once: each page is committed before the next is read.
 pub const PAGE: usize = 1000;
 
+/// Maximum HTTP response body accepted from libri-core (32 MiB).
+const MAX_BODY: usize = 32 << 20;
+/// Maximum HTTP status/header/chunk-size line length (16 KiB).
+const MAX_LINE: u64 = 16 << 10;
+
 pub struct Core {
     pub socket: PathBuf,
     token: String,
@@ -112,14 +117,14 @@ impl Core {
         stream.write_all(request.as_bytes()).map_err(|e| e.to_string())?;
         let mut reader = BufReader::new(stream);
         let mut status = String::new();
-        reader.read_line(&mut status).map_err(|e| e.to_string())?;
+        read_bounded_line(&mut reader, &mut status)?;
         let code: u16 = status.split(' ').nth(1).and_then(|c| c.parse().ok()).ok_or_else(|| format!("not an HTTP answer: {}", status.trim()))?;
         let mut chunked = false;
         loop {
             let mut header = String::new();
-            reader.read_line(&mut header).map_err(|e| e.to_string())?;
+            let n = read_bounded_line(&mut reader, &mut header)?;
             let header = header.trim_end();
-            if header.is_empty() {
+            if n == 0 || header.is_empty() {
                 break;
             }
             if let Some((name, value)) = header.split_once(':')
@@ -129,29 +134,57 @@ impl Core {
                 chunked = true;
             }
         }
-        let mut body = Vec::new();
-        if chunked {
-            loop {
-                let mut size = String::new();
-                reader.read_line(&mut size).map_err(|e| e.to_string())?;
-                let size = usize::from_str_radix(size.trim().split(';').next().unwrap_or(""), 16).map_err(|_| "a chunk without a size")?;
-                if size == 0 {
-                    break;
-                }
-                let start = body.len();
-                body.resize(start + size + 2, 0);
-                reader.read_exact(&mut body[start..]).map_err(|e| e.to_string())?;
-                body.truncate(start + size);
-            }
-        } else {
-            reader.read_to_end(&mut body).map_err(|e| e.to_string())?;
-        }
+        let body = read_http_body(&mut reader, chunked, MAX_BODY)?;
         if code != 200 {
             let failure: Value = serde_json::from_slice(&body).unwrap_or_default();
             return Err(format!("{code}: {}", failure["error"]["message"].as_str().unwrap_or("")));
         }
         Ok(body)
     }
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, out: &mut String) -> Result<usize, String> {
+    let n = reader.by_ref().take(MAX_LINE).read_line(out).map_err(|e| e.to_string())?;
+    if n > 0 && !out.ends_with('\n') && n as u64 >= MAX_LINE {
+        return Err(format!("HTTP header line exceeds {MAX_LINE} bytes"));
+    }
+    Ok(n)
+}
+
+fn read_http_body<R: BufRead>(reader: &mut R, chunked: bool, max_body: usize) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    if chunked {
+        loop {
+            let mut size_line = String::new();
+            let n = read_bounded_line(reader, &mut size_line)?;
+            if n == 0 {
+                return Err("unexpected EOF reading chunk size".into());
+            }
+            let size = usize::from_str_radix(size_line.trim().split(';').next().unwrap_or(""), 16).map_err(|_| "a chunk without a size")?;
+            if size == 0 {
+                break;
+            }
+            let new_len = body
+                .len()
+                .checked_add(size)
+                .filter(|&total| total <= max_body)
+                .ok_or_else(|| format!("response body exceeds {max_body} bytes"))?;
+            let start = body.len();
+            body.resize(new_len + 2, 0);
+            reader.read_exact(&mut body[start..]).map_err(|e| e.to_string())?;
+            if &body[new_len..] != b"\r\n" {
+                return Err("malformed chunk framing".into());
+            }
+            body.truncate(new_len);
+        }
+    } else {
+        let cap = (max_body as u64).saturating_add(1);
+        reader.by_ref().take(cap).read_to_end(&mut body).map_err(|e| e.to_string())?;
+        if body.len() > max_body {
+            return Err(format!("response body exceeds {max_body} bytes"));
+        }
+    }
+    Ok(body)
 }
 
 /// The account's runtime folder: `$XDG_RUNTIME_DIR`, else `/run/user/UID` on
@@ -337,5 +370,26 @@ mod tests {
         let Some(Event::Session(id, s)) = meaning(&updated) else { panic!() };
         assert_eq!(id, "ses_1");
         assert_eq!(s.memory.as_deref(), Some("tutor"));
+    }
+
+    #[test]
+    fn caps_http_body_and_chunk_sizes() {
+        let mut ok_chunked = std::io::Cursor::new(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".as_slice());
+        assert_eq!(read_http_body(&mut ok_chunked, true, 64).unwrap(), b"hello world");
+
+        // Malformed huge hex chunk size is rejected before allocating.
+        let mut huge_chunk = std::io::Cursor::new(b"ffffffffffffffff\r\n".as_slice());
+        assert!(read_http_body(&mut huge_chunk, true, 64).is_err());
+
+        // Cumulative chunk total above max_body is rejected.
+        let mut over_chunked = std::io::Cursor::new(b"5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n".as_slice());
+        assert!(read_http_body(&mut over_chunked, true, 8).is_err());
+
+        // Unchunked payload above max_body is rejected without reading unboundedly.
+        let mut over_plain = std::io::Cursor::new(vec![b'x'; 20]);
+        assert!(read_http_body(&mut over_plain, false, 16).is_err());
+
+        let mut ok_plain = std::io::Cursor::new(vec![b'x'; 16]);
+        assert_eq!(read_http_body(&mut ok_plain, false, 16).unwrap().len(), 16);
     }
 }

@@ -96,10 +96,12 @@ pub struct Stored {
     pub text: String,
 }
 
-/// A memory open for writing, inside one transaction until `commit`.
+/// A memory open for writing, opening a scoped `BEGIN IMMEDIATE` transaction
+/// only when writes occur and closing it on `commit` or `rollback`.
 pub struct Writer {
     c: Connection,
     words: HashMap<String, i64>,
+    in_tx: bool,
     pub added: u64,
 }
 
@@ -110,8 +112,25 @@ impl Writer {
         let c = Connection::open(path)?;
         c.busy_timeout(std::time::Duration::from_secs(10))?;
         c.execute_batch(SCHEMA)?;
-        c.execute_batch("pragma synchronous=normal; begin")?;
-        Ok(Writer { c, words: HashMap::new(), added: 0 })
+        c.execute_batch("pragma synchronous=normal")?;
+        Ok(Writer { c, words: HashMap::new(), in_tx: false, added: 0 })
+    }
+
+    fn ensure_tx(&mut self) -> rusqlite::Result<()> {
+        if !self.in_tx {
+            self.c.execute_batch("begin immediate")?;
+            self.in_tx = true;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn in_tx(&self) -> bool {
+        self.in_tx
+    }
+
+    pub fn max_id(&self) -> rusqlite::Result<i64> {
+        self.c.query_row("select coalesce(max(i), 0) from msg", [], |r| r.get(0))
     }
 
     /// Store a message unless its uid is already stored. Returns whether it was new.
@@ -131,6 +150,7 @@ impl Writer {
         if m.text.trim().is_empty() {
             return Ok(false);
         }
+        self.ensure_tx()?;
         let n = self.c.execute(
             "insert or ignore into msg(uid, host, harness, session, kind, date, text) values(?,?,?,?,?,?,?)",
             params![m.uid, m.host, m.harness, m.session, m.kind, m.date, m.text],
@@ -192,6 +212,10 @@ impl Writer {
     /// Take in messages moved here from another memory. One moved here
     /// before and away again is simply shown again.
     pub fn take_in(&mut self, rows: &[(i64, Stored)]) -> rusqlite::Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.ensure_tx()?;
         for (_, m) in rows {
             if !self.add_row(m)? {
                 self.c.execute("delete from moved where mid=(select i from msg where uid=?)", [&m.uid])?;
@@ -201,6 +225,10 @@ impl Writer {
     }
 
     pub fn mark_moved(&mut self, rows: &[(i64, Stored)], to: &str) -> rusqlite::Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.ensure_tx()?;
         for (i, _) in rows {
             self.c.execute("insert or replace into moved values(?,?)", params![i, to])?;
         }
@@ -209,26 +237,37 @@ impl Writer {
 
     /// Fold the vocabulary counts in and commit everything added since the last commit.
     pub fn commit(&mut self) -> rusqlite::Result<()> {
+        if !self.in_tx && self.words.is_empty() {
+            return Ok(());
+        }
+        self.ensure_tx()?;
         {
             let mut up = self.c.prepare_cached("update v set df=df+? where word=?")?;
             let mut ins = self.c.prepare_cached("insert into v values(?,?)")?;
             let mut gram = self.c.prepare_cached("insert or ignore into g values(?,?)")?;
-            for (w, k) in self.words.drain() {
+            for (w, &k) in &self.words {
                 if up.execute(params![k, w])? == 0 {
                     ins.execute(params![w, k])?;
-                    for x in grams(&w) {
+                    for x in grams(w) {
                         gram.execute(params![x, w])?;
                     }
                 }
             }
         }
-        self.c.execute_batch("commit; begin")
+        self.c.execute_batch("commit")?;
+        self.in_tx = false;
+        self.words.clear();
+        Ok(())
     }
 
-    /// Discard everything added since the last commit and open a fresh transaction.
+    /// Discard everything added since the last commit.
     pub fn rollback(&mut self) -> rusqlite::Result<()> {
         self.words.clear();
-        self.c.execute_batch("rollback; begin")
+        if self.in_tx {
+            self.in_tx = false;
+            self.c.execute_batch("rollback")?;
+        }
+        Ok(())
     }
 }
 

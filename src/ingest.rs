@@ -165,6 +165,30 @@ create table if not exists core_sessions(id text primary key, handle text, ephem
 create table if not exists core_cursors(socket text primary key, cursor text not null);
 ";
 
+fn load_routes(state: &Connection) -> rusqlite::Result<HashMap<String, String>> {
+    state
+        .prepare("select session, memory from assignments order by date, rowid")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect()
+}
+
+fn load_core(state: &Connection) -> rusqlite::Result<HashMap<String, crate::libri_core::Session>> {
+    state
+        .prepare("select id, handle, ephemeral, cwd, memory from core_sessions")?
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                crate::libri_core::Session {
+                    handle: r.get(1)?,
+                    ephemeral: r.get(2)?,
+                    cwd: r.get(3)?,
+                    memory: r.get(4)?,
+                },
+            ))
+        })?
+        .collect()
+}
+
 impl Ingest {
     pub fn open() -> rusqlite::Result<Ingest> {
         std::fs::create_dir_all(store::home()).ok();
@@ -187,26 +211,10 @@ impl Ingest {
             .prepare("select path, pos, head from files")?
             .query_map([], |r| Ok((PathBuf::from(r.get::<_, String>(0)?), (r.get::<_, i64>(1)? as u64, r.get(2)?))))?
             .collect::<Result<_, _>>()?;
-        let routes = state
-            .prepare("select session, memory from assignments order by date, rowid")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<Result<_, _>>()?;
+        let routes = load_routes(&state)?;
         let rules = directory_rules(&std::env::var("HIPPO2_DIRECTORY_MEMORIES").unwrap_or_default())
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(format!("HIPPO2_DIRECTORY_MEMORIES: {e}").into()))?;
-        let core: HashMap<String, crate::libri_core::Session> = state
-            .prepare("select id, handle, ephemeral, cwd, memory from core_sessions")?
-            .query_map([], |r| {
-                Ok((
-                    r.get(0)?,
-                    crate::libri_core::Session {
-                        handle: r.get(1)?,
-                        ephemeral: r.get(2)?,
-                        cwd: r.get(3)?,
-                        memory: r.get(4)?,
-                    },
-                ))
-            })?
-            .collect::<Result<_, _>>()?;
+        let core = load_core(&state)?;
         let handles = core.values().filter_map(|s| s.handle.clone()).collect();
         let cursors = state
             .prepare("select socket, cursor from core_cursors")?
@@ -316,6 +324,22 @@ impl Ingest {
         }
     }
 
+    /// Roll back uncommitted writer transactions and revert dirty in-memory
+    /// routing and session state back to what is committed in state.db.
+    fn rollback_batch(&mut self) {
+        self.rollback_writers();
+        self.routed.clear();
+        self.moves.clear();
+        self.core_read.clear();
+        if let Ok(routes) = load_routes(&self.state) {
+            self.routes = routes;
+        }
+        if let Ok(core) = load_core(&self.state) {
+            self.handles = core.values().filter_map(|s| s.handle.clone()).collect();
+            self.core = core;
+        }
+    }
+
     /// Carry out the moves not yet done. A move copies the range into the
     /// target memory and marks it moved out of the source; neither memory's
     /// message rows are changed or deleted.
@@ -328,10 +352,16 @@ impl Ingest {
         for (uid, _session, source, a, b, target) in pending {
             if source != target {
                 let rows = self.writer(&source)?.range(a, b)?;
-                self.writer(&target)?.take_in(&rows)?;
-                self.writer(&target)?.commit()?;
-                self.writer(&source)?.mark_moved(&rows, &target)?;
-                self.writer(&source)?.commit()?;
+                if rows.is_empty() {
+                    if self.writer(&source)?.max_id()? < a.max(b) {
+                        continue;
+                    }
+                } else {
+                    self.writer(&target)?.take_in(&rows)?;
+                    self.writer(&target)?.commit()?;
+                    self.writer(&source)?.mark_moved(&rows, &target)?;
+                    self.writer(&source)?.commit()?;
+                }
             }
             self.state.execute("update moves set done=1 where uid=?", [uid])?;
         }
@@ -342,11 +372,15 @@ impl Ingest {
         if let Some(l) = &mut self.libri {
             l.refresh();
         }
-        match source {
+        let res = match source {
             Source::Lines(f) => self.pass_lines(f.as_ref()),
             Source::Table(t) => self.pass_table(t.as_ref()),
             Source::Core(c) => self.pass_core(c),
+        };
+        if res.is_err() {
+            self.rollback_batch();
         }
+        res
     }
 
     /// Take in what the Libri core's log has gained, a page at a time: the
@@ -393,7 +427,7 @@ impl Ingest {
                     Some(Event::Session(id, session)) => self.core_session(id, session),
                     Some(Event::Item { session, date, item }) => {
                         let Some(known) = self.core.get(&session).cloned() else {
-                            self.rollback_writers();
+                            self.rollback_batch();
                             self.failed(&key, format!("an item of {session}, whose record the log never gave: reading stops here"));
                             return Ok(done);
                         };
@@ -500,11 +534,11 @@ impl Ingest {
                 }
             }
             if pos != start || now != head {
-                done.files += 1;
-                done.bytes += pos.saturating_sub(start);
-                self.files.insert(path.clone(), (pos, now.clone()));
                 // Commit file by file: the memories first, then the offset.
                 self.commit(Some((&path, pos, &now)))?;
+                self.files.insert(path.clone(), (pos, now));
+                done.files += 1;
+                done.bytes += pos.saturating_sub(start);
             }
         }
         Ok(done)
@@ -532,9 +566,9 @@ impl Ingest {
                 }
             }
             if next != cursor {
-                done.files += 1;
-                self.files.insert(db.clone(), (next as u64, vec![]));
                 self.commit(Some((&db, next as u64, &[])))?;
+                self.files.insert(db.clone(), (next as u64, vec![]));
+                done.files += 1;
             }
         }
         Ok(done)
@@ -542,7 +576,11 @@ impl Ingest {
 
     /// Commit what `file` took in outside a pass (the backfill).
     pub fn finish(&mut self) -> rusqlite::Result<()> {
-        self.commit(None)
+        let res = self.commit(None);
+        if res.is_err() {
+            self.rollback_batch();
+        }
+        res
     }
 }
 
@@ -865,7 +903,9 @@ mod store_tests {
         ing.finish().unwrap();
         assert_eq!(rows("main").len(), main_before_bad);
 
-        // Writer::rollback discards uncommitted rows while keeping the writer usable.
+        // Scoped transactions: no writer holds an open transaction while idle,
+        // and Writer::rollback discards uncommitted rows while keeping the writer usable.
+        assert!(ing.writers.values().all(|w| !w.in_tx()));
         ing.writer("main")
             .unwrap()
             .add(
@@ -880,9 +920,68 @@ mod store_tests {
                 },
             )
             .unwrap();
+        assert!(ing.writer("main").unwrap().in_tx());
         ing.writer("main").unwrap().rollback().unwrap();
+        assert!(!ing.writer("main").unwrap().in_tx());
         ing.writer("main").unwrap().commit().unwrap();
+        assert!(!ing.writer("main").unwrap().in_tx());
         assert_eq!(rows("main").len(), main_before_bad);
+
+        // rollback_batch reverts dirty in-memory routing and session state.
+        ing.file(Record {
+            message: Message {
+                uid: "rb-route".into(),
+                harness: "claude",
+                session: "s-dirty".into(),
+                kind: "user",
+                date: "2026-11-18T12:00:11.000Z".into(),
+                text: "dirty routed message".into(),
+            },
+            route: Some("tutor".into()),
+            moving: None,
+            directory: None,
+        })
+        .unwrap();
+        assert_eq!(ing.memory_of("s-dirty"), "tutor");
+        ing.rollback_batch();
+        assert_eq!(ing.memory_of("s-dirty"), "main");
+        assert!(ing.routed.is_empty());
+        assert!(ing.writers.values().all(|w| !w.in_tx()));
+        assert_eq!(rows("tutor").len(), tutor_before + 2);
+
+        // A pending move whose target id has not been ingested yet stays done=0 until the rows arrive.
+        let future_id = ing.writer("main").unwrap().max_id().unwrap() + 1;
+        ing.state
+            .execute(
+                "insert into moves(uid, session, source, from_id, to_id, target, date) values(?,?,?,?,?,?,?)",
+                params!["mv-future", "s-fut", "main", future_id, future_id, "jobs", "2026-11-18T12:00:12"],
+            )
+            .unwrap();
+        ing.apply_moves().unwrap();
+        let done_before: i64 = ing.state.query_row("select done from moves where uid='mv-future'", [], |r| r.get(0)).unwrap();
+        assert_eq!(done_before, 0);
+        ing.file(Record::new(Message {
+            uid: "fut-1".into(),
+            harness: "claude",
+            session: "s-fut".into(),
+            kind: "user",
+            date: "2026-11-18T12:00:13.000Z".into(),
+            text: "unique_moved_token_xyz".into(),
+        }))
+        .unwrap();
+        ing.finish().unwrap();
+        let done_after: i64 = ing.state.query_row("select done from moves where uid='mv-future'", [], |r| r.get(0)).unwrap();
+        assert_eq!(done_after, 1);
+        assert!(rows("jobs").iter().any(|r| r.1 == "unique_moved_token_xyz"));
+
+        // Moved-out rows must not skew search term df counts, and grep with --kind breaks early.
+        let main_ro = store::open_read("main").unwrap().unwrap();
+        let moved_term = crate::search::Term::new(&main_ro, "unique_moved_token_xyz").unwrap();
+        assert_eq!(moved_term.df, 0);
+        let mem = crate::search::Memory { c: &main_ro, spell: false };
+        let grep_out = mem.grep(vec!["--kind".into(), "user".into(), "--n".into(), "1".into(), "question".into()]).unwrap();
+        assert!(grep_out.contains("newest 1 (there may be more"), "{grep_out}");
+        drop(main_ro);
 
         // An existing state.db without the core_sessions.memory column migrates cleanly on Ingest::open().
         drop(ing);

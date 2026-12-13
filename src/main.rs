@@ -37,18 +37,45 @@ environment: HIPPO2_HOME (default ~/.local/share/hippo2); HIPPO2_TZ (days and ti
              HIPPO2_MEMORY=NAME starts `hippo2 mcp` in that memory (set by a host such as Libri);
              HIPPO2_OFF=NAME,... turns off readers (libri-core, claude-code, codex, omp, opencode, muse, libri) or spelling repair (spell)";
 
+fn parse_memory(a: &mut Vec<String>) -> Result<String, String> {
+    let Some(k) = a.iter().position(|x| x == "--memory") else {
+        return Ok(ingest::DEFAULT_MEMORY.to_owned());
+    };
+    a.remove(k);
+    if k >= a.len() {
+        return Err("--memory requires a memory name".into());
+    }
+    let memory = a.remove(k);
+    if !store::valid_name(&memory) {
+        return Err(format!("'{memory}' is not a memory name: lower-case letters, digits and dashes"));
+    }
+    Ok(memory)
+}
+
+fn parse_interval(a: &[String]) -> Result<Duration, String> {
+    let Some(k) = a.iter().position(|x| x == "--interval") else {
+        return Ok(Duration::from_secs(1));
+    };
+    let raw = a.get(k + 1).ok_or_else(|| "--interval requires a positive number of seconds".to_owned())?;
+    let secs: f64 = raw.parse().map_err(|_| format!("invalid --interval '{raw}': must be a finite positive number"))?;
+    if !secs.is_finite() || secs <= 0.0 {
+        return Err(format!("invalid --interval '{raw}': must be a finite positive number"));
+    }
+    Duration::try_from_secs_f64(secs).map_err(|_| format!("invalid --interval '{raw}': out of range"))
+}
+
 fn main() {
     let mut a: Vec<String> = std::env::args().skip(1).collect();
-    let mut memory = ingest::DEFAULT_MEMORY.to_owned();
-    if let Some(k) = a.iter().position(|x| x == "--memory") {
-        a.remove(k);
-        if k < a.len() {
-            memory = a.remove(k);
+    let mut memory = match parse_memory(&mut a) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("hippo2: {e}");
+            std::process::exit(1);
         }
-    }
+    };
     let cmd = if a.is_empty() { String::new() } else { a.remove(0) };
     let result: Result<(), String> = match cmd.as_str() {
-        "serve" => serve(a.iter().position(|x| x == "--interval").and_then(|k| a.get(k + 1)?.parse().ok()).unwrap_or(1.0)),
+        "serve" => parse_interval(&a).and_then(serve),
         "ingest" => run_pass(),
         "backfill" => match a.first() {
             Some(dir) => backfill(std::path::Path::new(dir)),
@@ -119,7 +146,7 @@ fn backfill(dir: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-fn serve(interval: f64) -> Result<(), String> {
+fn serve(interval: Duration) -> Result<(), String> {
     let mut ing = ingest::Ingest::open().map_err(|e| e.to_string())?;
     let sources = sources();
     // Polling directory listings and file sizes each second costs a few
@@ -133,7 +160,7 @@ fn serve(interval: f64) -> Result<(), String> {
                 Err(e) => eprintln!("{name}: ingest failed: {e}"),
             }
         }
-        std::thread::sleep(Duration::from_secs_f64(interval));
+        std::thread::sleep(interval);
     }
 }
 
@@ -161,4 +188,37 @@ fn sources() -> Vec<(&'static str, ingest::Source)> {
     }
     out.retain(|(name, _)| on(name));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_cli_memory_flag() {
+        let mut args: Vec<String> = vec!["recall".into(), "hello".into()];
+        assert_eq!(parse_memory(&mut args).unwrap(), "main");
+        assert_eq!(args, ["recall", "hello"]);
+
+        let mut args: Vec<String> = vec!["--memory".into(), "jobs-2".into(), "recall".into()];
+        assert_eq!(parse_memory(&mut args).unwrap(), "jobs-2");
+        assert_eq!(args, ["recall"]);
+
+        for bad in ["../etc", "BadName", "a_b", "", "a b"] {
+            let mut args: Vec<String> = vec!["--memory".into(), bad.into(), "recall".into()];
+            assert!(parse_memory(&mut args).is_err(), "{bad} should fail");
+        }
+        let mut missing: Vec<String> = vec!["--memory".into()];
+        assert!(parse_memory(&mut missing).is_err());
+    }
+
+    #[test]
+    fn validates_serve_interval_flag() {
+        assert_eq!(parse_interval(&[]).unwrap(), Duration::from_secs(1));
+        assert_eq!(parse_interval(&["--interval".into(), "0.5".into()]).unwrap(), Duration::from_millis(500));
+        for bad in ["0", "-1", "NaN", "inf", "-inf", "1e309", "abc"] {
+            assert!(parse_interval(&["--interval".into(), bad.into()]).is_err(), "{bad} should fail");
+        }
+        assert!(parse_interval(&["--interval".into()]).is_err());
+    }
 }
