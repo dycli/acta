@@ -2,20 +2,25 @@
 //! message verbatim in one SQLite file per memory, and serves read-only
 //! recall tools over MCP. No model is ever called.
 
+mod agy;
 mod backfill;
 mod claude;
 mod codex;
-mod libri_core;
+mod dsh;
+mod grok;
 mod ingest;
 mod libri;
+mod libri_core;
 mod mcp;
 mod muse;
 mod omp;
 mod opencode;
+mod pi;
 mod search;
 mod spell;
 mod store;
 mod time;
+mod vibe;
 
 use std::time::{Duration, Instant};
 
@@ -29,13 +34,16 @@ hippo2 [--memory NAME] recall WORDS | open ID... | around ID [K] | timeline WORD
                                     the MCP tools from the command line (memory defaults to main)
 environment: HIPPO2_HOME (default ~/.local/share/hippo2); HIPPO2_TZ (days and times shown; default the system zone);
              log locations HIPPO2_CLAUDE_PROJECTS (~/.claude/projects), HIPPO2_CODEX_HOME (~/.codex),
-             HIPPO2_OMP_SESSIONS (~/.omp/agent/sessions), HIPPO2_OPENCODE_DATA (~/.local/share/opencode),
-             HIPPO2_MUSE_SESSIONS (~/.local/share/muse/sessions), HIPPO2_LIBRI_CONFIG (/etc/libri/libri.toml);
+             HIPPO2_OMP_SESSIONS (~/.omp/agent/sessions), HIPPO2_PI_SESSIONS (~/.pi/agent/sessions),
+             HIPPO2_OPENCODE_DATA (~/.local/share/opencode), HIPPO2_MUSE_SESSIONS (~/.local/share/muse/sessions),
+             HIPPO2_AGY_BRAIN (~/.gemini/antigravity-cli/brain), HIPPO2_DSH_SESSIONS (~/.dsh/sessions),
+             HIPPO2_GROK_SESSIONS (~/.grok/sessions), HIPPO2_VIBE_SESSIONS (~/.vibe/logs/session/unified),
+             HIPPO2_LIBRI_CONFIG (/etc/libri/libri.toml);
              the Libri core: HIPPO2_LIBRI_CORE_SOCKET (libri-core/client.sock in $XDG_RUNTIME_DIR, else /run/user/UID), and
              HIPPO2_LIBRI_CORE_TOKEN_FILE ($HIPPO2_HOME/libri-core.token), a read credential, without which it is not read;
              HIPPO2_DIRECTORY_MEMORIES=FOLDER=MEMORY,... files sessions run in a folder (or below it) to that memory;
              HIPPO2_MEMORY=NAME starts `hippo2 mcp` in that memory (set by a host such as Libri);
-             HIPPO2_OFF=NAME,... turns off readers (libri-core, claude-code, codex, omp, opencode, muse, libri) or spelling repair (spell)";
+             HIPPO2_OFF=NAME,... turns off readers (libri-core, claude-code, codex, omp, pi, opencode, muse, agy, dsh, grok, vibe, libri) or spelling repair (spell)";
 
 fn parse_memory(a: &mut Vec<String>) -> Result<String, String> {
     let Some(k) = a.iter().position(|x| x == "--memory") else {
@@ -180,8 +188,13 @@ fn sources() -> Vec<(&'static str, ingest::Source)> {
         ("claude-code", Lines(Box::new(claude::ClaudeCode { root: claude::ClaudeCode::default_root() }))),
         ("codex", Lines(Box::new(codex::Codex { root: codex::Codex::default_root() }))),
         ("omp", Lines(Box::new(omp::Omp { root: omp::Omp::default_root() }))),
+        ("pi", Lines(Box::new(pi::Pi { root: pi::Pi::default_root() }))),
         ("muse", Lines(Box::new(muse::Muse { root: muse::Muse::default_root() }))),
+        ("agy", Lines(Box::new(agy::Agy { root: agy::Agy::default_root() }))),
         ("opencode", Table(Box::new(opencode::OpenCode { root: opencode::OpenCode::default_root() }))),
+        ("grok", Table(Box::new(grok::Grok { root: grok::Grok::default_root() }))),
+        ("dsh", Table(Box::new(dsh::Dsh { root: dsh::Dsh::default_root() }))),
+        ("vibe", Table(Box::new(vibe::Vibe { root: vibe::Vibe::default_root() }))),
     ]);
     if let Some(l) = libri::Libri::discover() {
         out.push(("libri", Lines(Box::new(l))));

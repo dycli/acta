@@ -69,9 +69,14 @@ pub trait Format {
     fn parse(&self, path: &Path, session: &str, at: u64, line: &[u8], out: &mut Vec<Record>);
 }
 
-/// A harness that keeps its sessions in SQLite.
+/// A harness that keeps its sessions in SQLite or per-session archives.
 pub trait Table {
     fn databases(&self) -> Vec<PathBuf>;
+    /// When a path holds one session whose id is known from the path, name it
+    /// so `Ingest` can skip Libri-owned sessions before reading or decompressing.
+    fn session(&self, _db: &Path) -> Option<String> {
+        None
+    }
     /// The records added or completed past the cursor, and the new cursor.
     fn read(&self, db: &Path, cursor: i64, out: &mut Vec<Record>) -> rusqlite::Result<i64>;
 }
@@ -505,6 +510,12 @@ impl Ingest {
             let start = pos;
             match format.begin(&path, &first) {
                 None => pos = size, // left out: remember the size so it is not looked at again until it grows
+                Some(session)
+                    if !session.is_empty()
+                        && (self.handles.contains(&session) || self.libri.as_ref().is_some_and(|l| l.holds(&session))) =>
+                {
+                    pos = size; // already recorded by Libri or Libri core
+                }
                 Some(session) => {
                     let directory = format.directory(&path, &first);
                     let mut line = Vec::new();
@@ -547,6 +558,11 @@ impl Ingest {
     fn pass_table(&mut self, table: &dyn Table) -> rusqlite::Result<Pass> {
         let mut done = Pass::default();
         for db in table.databases() {
+            if let Some(session) = table.session(&db)
+                && (self.handles.contains(&session) || self.libri.as_ref().is_some_and(|l| l.holds(&session)))
+            {
+                continue;
+            }
             let cursor = self.files.get(&db).map_or(0, |f| f.0 as i64);
             let mut records = Vec::new();
             let next = match table.read(&db, cursor, &mut records) {
