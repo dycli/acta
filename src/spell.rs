@@ -77,7 +77,7 @@ fn near(c: &Connection, w: &str, df: i64, limit: Option<usize>, has_conv: bool, 
         vec!["?"; gs.len()].join(",")
     );
     let mut args: Vec<rusqlite::types::Value> = gs.into_iter().map(Into::into).collect();
-    args.push((3.max(20 * df)).into());
+    args.push((3.max(10 * df)).into());
     let mut st = c.prepare_cached(&sql)?;
     let mut out: Vec<(usize, bool, i64, String)> = vec![];
     let mut q = st.query(rusqlite::params_from_iter(args))?;
@@ -96,8 +96,9 @@ fn near(c: &Connection, w: &str, df: i64, limit: Option<usize>, has_conv: bool, 
     let mut got: Vec<(usize, bool, String, i64)> = vec![];
     for (d, s, _, cand) in out.into_iter().take(6) {
         let n = passages_matching(c, &cand, has_conv, has_moved)?;
+        let min_n = if d == 1 { 3.max(10 * df) } else { 3.max(20 * df) };
         // a second spelling only when it is as close as the first and not far rarer
-        if n >= 3.max(20 * df) && (got.is_empty() || ((d, s) == (got[0].0, got[0].1) && n * 20 >= got[0].3)) {
+        if n >= min_n && (got.is_empty() || ((d, s) == (got[0].0, got[0].1) && n * 20 >= got[0].3)) {
             got.push((d, s, cand, n));
         }
     }
@@ -110,7 +111,9 @@ fn common_word(c: &Connection, w: &str) -> R<bool> {
 
 fn respell(c: &Connection, t: &mut Term, notes: &mut Vec<String>, has_conv: bool, has_moved: bool) -> R<()> {
     let w = t.toks[0].clone();
-    if t.toks.len() > 1 || w.chars().count() < 4 || !w.chars().all(char::is_alphabetic) || t.df > 5 {
+    let wlen = w.chars().count();
+    let max_rare = if wlen >= 7 { 15 } else { 3 };
+    if t.toks.len() > 1 || wlen < 4 || !w.chars().all(char::is_alphabetic) || t.df > max_rare {
         return Ok(());
     }
     let was = t.df;
@@ -131,8 +134,10 @@ fn respell(c: &Connection, t: &mut Term, notes: &mut Vec<String>, has_conv: bool
     }
     let names = found.iter().map(|(x, n)| if *n > 0 { format!("'{x}' ({n} passages)") } else { format!("'{x}'") }).collect::<Vec<_>>().join(" or ");
     if was > 0 {
-        // When a rare typo has an overwhelmingly common 1-edit match (>=50x), search both automatically!
-        if found[0].1 >= 50 * was {
+        // Auto-expand recurring typos: long words (>=7 chars) at >=25x ratio,
+        // short words (<=6 chars) only at >=50x ratio so rare real words like 'beard' stay clean.
+        let ratio = if wlen >= 7 { 25 } else { 50 };
+        if found[0].1 >= ratio * was && distance(&w, &found[0].0) == 1 {
             for (x, _) in &found {
                 t.also(c, x, has_conv, has_moved)?;
             }

@@ -28,7 +28,10 @@ static STOP: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
 its this that these those what which who when where why how there here as if then than so but about into out up down over after before now still just
 any some all no yes can could would should will shall may might must tell asked ask say said says get got make made use used need want wanted like
 thing things didn don doesn wasn isn aren won haven hasn wouldn couldn shouldn actually really ever yet latest currently current exactly remember
-forgot talked mentioned please much many because regarding"
+forgot talked mentioned please much many because regarding happened happen
+arent cant didnt doesnt dont hadnt hasnt havent isnt mustnt shouldnt wasnt werent wont wouldnt couldnt
+im ive ill youre youve youll theyre theyve weve thats whats whos wheres heres theres lets
+gonna wanna gotta kinda sorta tbh imo lmao lol yeah yep nope ok okay alright"
         .split_whitespace()
         .collect()
 });
@@ -692,8 +695,15 @@ impl<'a> Memory<'a> {
             )
             .unwrap();
         }
-        for (j, k, x) in self.next_conversation(h.mid, 1)? {
-            write!(out, "\n   then {j} {k}: {}", one_line(&x, 170)).unwrap();
+        let next_n = if with_before && h.kind == "user" { 2 } else { 1 };
+        let nexts = self.next_conversation(h.mid, next_n)?;
+        for (idx, (j, k, x)) in nexts.iter().enumerate() {
+            // If the first follow-up is already an assistant reply, one line is enough;
+            // if the user sent two messages in a row, also show the assistant's reply right after.
+            if idx == 1 && nexts[0].1 != "user" {
+                break;
+            }
+            write!(out, "\n   then {j} {k}: {}", one_line(x, if idx == 0 && k == "talk" { 240 } else { 180 })).unwrap();
         }
         Ok(out)
     }
@@ -785,7 +795,7 @@ impl<'a> Memory<'a> {
         let tool = if only.is_some() {
             vec![]
         } else {
-            self.ranked(&ts, &days, (&lo, &hi), &all, Scope::Tool { broad: strong.len() < 3 }, n_pass)?
+            self.ranked(&ts, &days, (&lo, &hi), &all, Scope::Tool { broad: conv.is_empty() || top < 0.35 }, n_pass)?
         };
         if conv.is_empty() && tool.is_empty() {
             let raws: Vec<&str> = ts.iter().map(|t| t.raw.as_str()).collect();
