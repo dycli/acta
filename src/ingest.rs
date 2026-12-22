@@ -992,9 +992,9 @@ mod store_tests {
 
         // Moved-out rows must not skew search term df counts, and grep with --kind breaks early.
         let main_ro = store::open_read("main").unwrap().unwrap();
-        let moved_term = crate::search::Term::new(&main_ro, "unique_moved_token_xyz").unwrap();
+        let moved_term = crate::search::Term::new(&main_ro, "unique_moved_token_xyz", store::has_conv_index(&main_ro), store::has_moved(&main_ro)).unwrap();
         assert_eq!(moved_term.df, 0);
-        let mem = crate::search::Memory { c: &main_ro, spell: false };
+        let mem = crate::search::Memory::new(&main_ro, false);
         let grep_out = mem.grep(vec!["--kind".into(), "user".into(), "--n".into(), "1".into(), "question".into()]).unwrap();
         assert!(grep_out.contains("newest 1 (there may be more"), "{grep_out}");
         drop(main_ro);

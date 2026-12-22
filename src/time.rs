@@ -52,6 +52,32 @@ pub fn day_range(day: &str) -> Option<(String, String)> {
     Some((start(d)?, start(d.checked_add(1.day()).ok()?)?))
 }
 
+/// A local calendar month as stored UTC times: [start, end).
+pub fn month_range(year: i32, month: i8) -> Option<(String, String)> {
+    let d = Date::new(year as i16, month, 1).ok()?;
+    let next = if month == 12 { Date::new(year as i16 + 1, 1, 1).ok()? } else { Date::new(year as i16, month + 1, 1).ok()? };
+    let start = |d: Date| Some(stored(d.to_zoned(ZONE.clone()).ok()?.timestamp()));
+    Some((start(d)?, start(next)?))
+}
+
+/// Today's local date "YYYY-MM-DD".
+pub fn local_today() -> String {
+    Timestamp::now().to_zoned(ZONE.clone()).date().to_string()
+}
+
+/// Yesterday's local date "YYYY-MM-DD".
+pub fn local_yesterday() -> String {
+    let d = Timestamp::now().to_zoned(ZONE.clone()).date();
+    d.checked_sub(1.day()).unwrap_or(d).to_string()
+}
+
+/// Stored UTC timestamp for `hours` hours ago.
+pub fn hours_ago(hours: i64) -> String {
+    let now = Timestamp::now();
+    let t = now.checked_sub(hours.max(0).hours()).unwrap_or(now);
+    stored(t)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

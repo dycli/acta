@@ -30,7 +30,8 @@ hippo2 ingest                       one ingest pass, then exit
 hippo2 backfill DIR                 import the harness history only the old hippo store DIR still holds (once)
 hippo2 mcp                          MCP server on stdio
 hippo2 memories                     list memories
-hippo2 [--memory NAME] recall WORDS | open ID... | around ID [K] | timeline WORDS | day DATE | grep REGEX
+hippo2 reindex                      ensure conversation FTS5 indexes exist on all memories
+hippo2 [--memory NAME] recall WORDS | recent [HOURS] | open ID... | around ID [K] | timeline WORDS | day DATE | grep REGEX
                                     the MCP tools from the command line (memory defaults to main)
 environment: HIPPO2_HOME (default ~/.local/share/hippo2); HIPPO2_TZ (days and times shown; default the system zone);
              log locations HIPPO2_CLAUDE_PROJECTS (~/.claude/projects), HIPPO2_CODEX_HOME (~/.codex),
@@ -94,7 +95,8 @@ fn main() {
             store::memories().iter().for_each(|m| println!("{m}"));
             Ok(())
         }
-        "recall" | "open" | "around" | "timeline" | "day" | "grep" => {
+        "reindex" => reindex_all(),
+        "recall" | "recent" | "open" | "around" | "timeline" | "day" | "grep" => {
             let args = tool_args(&cmd, &a);
             let t = Instant::now();
             let r = mcp::call(&mut memory, &cmd, &args);
@@ -118,6 +120,7 @@ fn tool_args(cmd: &str, a: &[String]) -> serde_json::Value {
     let joined = a.iter().map(|x| if x.contains(' ') { format!("'{x}'") } else { x.clone() }).collect::<Vec<_>>().join(" ");
     let n = |k: usize| a.get(k).and_then(|x| x.parse::<i64>().ok());
     match cmd {
+        "recent" => json!({"hours": n(0).unwrap_or(72), "limit": n(1).unwrap_or(15)}),
         "open" => json!({"ids": a.iter().filter_map(|x| x.parse::<i64>().ok()).collect::<Vec<_>>()}),
         "around" => json!({"id": n(0), "k": n(1).unwrap_or(5)}),
         "day" => json!({"date": a.first(), "page": n(1).unwrap_or(1), "all": a.iter().any(|x| x == "--all")}),
@@ -154,7 +157,22 @@ fn backfill(dir: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+fn reindex_all() -> Result<(), String> {
+    for name in store::memories() {
+        let t = Instant::now();
+        store::Writer::open(&name).map_err(|e| format!("{name}: {e}"))?;
+        println!("{name}: ready in {} ms", t.elapsed().as_millis());
+    }
+    Ok(())
+}
+
 fn serve(interval: Duration) -> Result<(), String> {
+    // Ensure all existing memories have the fast conversation index on startup.
+    for name in store::memories() {
+        if let Err(e) = store::Writer::open(&name) {
+            eprintln!("{name}: index migration failed: {e}");
+        }
+    }
     let mut ing = ingest::Ingest::open().map_err(|e| e.to_string())?;
     let sources = sources();
     // Polling directory listings and file sizes each second costs a few

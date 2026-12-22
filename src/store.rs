@@ -30,6 +30,11 @@ create view if not exists m as select * from msg where i not in (select mid from
 create table if not exists p(id integer primary key, mid integer not null, start integer not null, len integer not null);
 create index if not exists p_mid on p(mid);
 create virtual table if not exists f using fts5(text, content='', tokenize='porter unicode61');
+create table if not exists p_conv(id integer primary key, mid integer not null, start integer not null, len integer not null, kind text not null, date text not null, session text not null);
+create index if not exists p_conv_mid on p_conv(mid);
+create index if not exists p_conv_date on p_conv(date, id);
+create index if not exists p_conv_session on p_conv(session, mid);
+create virtual table if not exists f_conv using fts5(text, content='', tokenize='porter unicode61');
 create table if not exists v(word text primary key, df integer not null) without rowid;
 create table if not exists g(gram text, word text, primary key(gram, word)) without rowid;
 ";
@@ -69,7 +74,27 @@ pub fn open_read(name: &str) -> rusqlite::Result<Option<Connection>> {
     }
     let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     c.busy_timeout(std::time::Duration::from_secs(10))?;
+    let _ = c.execute_batch("pragma query_only=on; pragma mmap_size=268435456; pragma cache_size=-65536; pragma temp_store=memory;");
     Ok(Some(c))
+}
+
+/// Whether this database has a populated dedicated conversation index (`p_conv` + `f_conv`).
+pub fn has_conv_index(c: &Connection) -> bool {
+    let has_table = c
+        .query_row("select 1 from sqlite_master where type='table' and name='p_conv'", [], |_| Ok(()))
+        .optional()
+        .ok()
+        .flatten()
+        .is_some();
+    if !has_table {
+        return false;
+    }
+    c.query_row("select 1 from p_conv limit 1", [], |_| Ok(())).optional().ok().flatten().is_some()
+}
+
+/// Whether any messages in this memory have been marked moved out.
+pub fn has_moved(c: &Connection) -> bool {
+    c.query_row("select 1 from moved limit 1", [], |_| Ok(())).optional().ok().flatten().is_some()
 }
 
 /// A message as a log parser hands it over. `uid` is unique within the
@@ -107,12 +132,18 @@ pub struct Writer {
 
 impl Writer {
     pub fn open(name: &str) -> rusqlite::Result<Writer> {
-        let path = memory_path(name);
-        std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+        Self::open_path(&memory_path(name))
+    }
+
+    pub fn open_path(path: &Path) -> rusqlite::Result<Writer> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+        }
         let c = Connection::open(path)?;
         c.busy_timeout(std::time::Duration::from_secs(10))?;
         c.execute_batch(SCHEMA)?;
-        c.execute_batch("pragma synchronous=normal")?;
+        c.execute_batch("pragma synchronous=normal; pragma cache_size=-65536; pragma temp_store=memory;")?;
+        ensure_conv_index(&c)?;
         Ok(Writer { c, words: HashMap::new(), in_tx: false, added: 0 })
     }
 
@@ -159,13 +190,30 @@ impl Writer {
             return Ok(false);
         }
         let mid = self.c.last_insert_rowid();
+        let is_conv = CONVERSATION.contains(&m.kind.as_str());
+        let parts = passages(&m.text);
         let mut ip = self.c.prepare_cached("insert into p(mid, start, len) values(?,?,?)")?;
         let mut ifts = self.c.prepare_cached("insert into f(rowid, text) values(?,?)")?;
-        for (s, l) in passages(&m.text) {
+        let mut ipc = if is_conv {
+            Some(self.c.prepare_cached("insert into p_conv(mid, start, len, kind, date, session) values(?,?,?,?,?,?)")?)
+        } else {
+            None
+        };
+        let mut iftsc = if is_conv {
+            Some(self.c.prepare_cached("insert into f_conv(rowid, text) values(?,?)")?)
+        } else {
+            None
+        };
+        for &(s, l) in &parts {
+            let slice = &m.text[s..s + l];
             ip.execute(params![mid, s as i64, l as i64])?;
-            ifts.execute(params![self.c.last_insert_rowid(), &m.text[s..s + l]])?;
+            ifts.execute(params![self.c.last_insert_rowid(), slice])?;
+            if let (Some(ipc), Some(iftsc)) = (ipc.as_mut(), iftsc.as_mut()) {
+                ipc.execute(params![mid, s as i64, l as i64, m.kind, m.date, m.session])?;
+                iftsc.execute(params![self.c.last_insert_rowid(), slice])?;
+            }
         }
-        if CONVERSATION.contains(&m.kind.as_str()) {
+        if is_conv {
             let mut seen = std::collections::HashSet::new();
             for w in vocabulary_words(&m.text) {
                 if seen.insert(w.clone()) {
@@ -268,6 +316,48 @@ impl Writer {
             self.c.execute_batch("rollback")?;
         }
         Ok(())
+    }
+}
+
+/// Self-healing migration: populate `p_conv` + `f_conv` for any conversation
+/// rows in `msg` past `max(p_conv.mid)` (either a one-time backfill on older
+/// databases or catching up rows written by an older daemon binary). Covers
+/// only conversation rows (`user`, `talk`, `from`, ~5% of total bytes).
+fn ensure_conv_index(c: &Connection) -> rusqlite::Result<()> {
+    let max_conv_mid: i64 = c.query_row("select coalesce(max(mid), 0) from p_conv", [], |r| r.get(0))?;
+    let missing = c
+        .query_row(
+            "select 1 from msg where i > ? and kind in ('user','talk','from') limit 1",
+            [max_conv_mid],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if !missing {
+        return Ok(());
+    }
+    c.execute_batch("begin immediate")?;
+    let res = (|| -> rusqlite::Result<()> {
+        let mut st = c.prepare("select i, kind, date, session, text from msg where i > ? and kind in ('user','talk','from') order by i")?;
+        let mut ipc = c.prepare("insert into p_conv(mid, start, len, kind, date, session) values(?,?,?,?,?,?)")?;
+        let mut iftsc = c.prepare("insert into f_conv(rowid, text) values(?,?)")?;
+        let mut q = st.query([max_conv_mid])?;
+        while let Some(r) = q.next()? {
+            let (mid, kind, date, session, text): (i64, String, String, String, String) =
+                (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+            for (s, l) in passages(&text) {
+                ipc.execute(params![mid, s as i64, l as i64, kind, date, session])?;
+                iftsc.execute(params![c.last_insert_rowid(), &text[s..s + l]])?;
+            }
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => c.execute_batch("commit"),
+        Err(e) => {
+            let _ = c.execute_batch("rollback");
+            Err(e)
+        }
     }
 }
 

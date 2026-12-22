@@ -19,8 +19,9 @@ ever called on write or read.
 ```sh
 hippo2 serve                           # ingest new log lines every second
 hippo2 ingest                          # run one ingest pass, then exit
-hippo2 mcp                             # stdio MCP server: recall, open, around, timeline, day, grep, memory_use, memory_move
-hippo2 [--memory NAME] recall WORDS    # run any recall tool from the CLI
+hippo2 reindex                         # ensure conversation FTS5 indexes are up to date
+hippo2 mcp                             # stdio MCP server: recall, recent, open, around, timeline, day, grep, memory_use, memory_move
+hippo2 [--memory NAME] recall WORDS    # run any recall tool from the CLI (recall, recent, grep, ...)
 ```
 
 ## Supported Harnesses
@@ -64,9 +65,11 @@ the destination and hidden from the source via the `moved` table and view `m`.
 - `$HIPPO2_HOME/state.db`: file offsets, core cursors, and append-only routing
   and move tables.
 
-`hippo2 mcp` opens memory databases read-only per call; SQLite WAL allows
-concurrent readers beside the single `hippo2 serve` writer with no custom
-socket protocol.
+`hippo2 mcp` keeps persistent read-only WAL connections per memory so SQLite's
+page cache and prepared statements stay hot across calls, while SQLite WAL
+allows concurrent readers beside the single `hippo2 serve` writer with no
+custom socket protocol. Conversation messages (`user`, `talk`, `from`) also
+maintain a compact `p_conv`/`f_conv` FTS5 index for sub-50ms recall.
 
 Timestamps are stored in UTC and displayed/grouped in the local time zone
 (`HIPPO2_TZ` or the system time zone).

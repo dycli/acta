@@ -49,12 +49,26 @@ fn sound(w: &str) -> String {
     out
 }
 
-fn passages_matching(c: &Connection, word: &str) -> R<i64> {
-    c.query_row("select count(*) from f join p on p.id=f.rowid where f match ? and p.mid not in (select mid from moved)", [format!("\"{word}\"")], |r| r.get(0))
+fn passages_matching(c: &Connection, word: &str, has_conv: bool, has_moved: bool) -> R<i64> {
+    let q = format!("\"{word}\"");
+    match (has_conv, has_moved) {
+        (true, false) => c.query_row("select count(*) from f_conv where f_conv match ?", [&q], |r| r.get(0)),
+        (true, true) => c.query_row(
+            "select count(*) from f_conv join p_conv on p_conv.id=f_conv.rowid where f_conv match ? and p_conv.mid not in (select mid from moved)",
+            [&q],
+            |r| r.get(0),
+        ),
+        (false, false) => c.query_row("select count(*) from f where f match ?", [&q], |r| r.get(0)),
+        (false, true) => c.query_row(
+            "select count(*) from f join p on p.id=f.rowid where f match ? and p.mid not in (select mid from moved)",
+            [&q],
+            |r| r.get(0),
+        ),
+    }
 }
 
 /// The chat's words closest in spelling to w that it uses far more than w.
-fn near(c: &Connection, w: &str, df: i64, limit: Option<usize>) -> R<Vec<(String, i64)>> {
+fn near(c: &Connection, w: &str, df: i64, limit: Option<usize>, has_conv: bool, has_moved: bool) -> R<Vec<(String, i64)>> {
     let gs: Vec<String> = grams(w).into_iter().collect();
     let len = w.chars().count();
     let limit = limit.unwrap_or(if len <= 5 { 1 } else { 2 });
@@ -81,7 +95,7 @@ fn near(c: &Connection, w: &str, df: i64, limit: Option<usize>) -> R<Vec<(String
     out.sort();
     let mut got: Vec<(usize, bool, String, i64)> = vec![];
     for (d, s, _, cand) in out.into_iter().take(6) {
-        let n = passages_matching(c, &cand)?;
+        let n = passages_matching(c, &cand, has_conv, has_moved)?;
         // a second spelling only when it is as close as the first and not far rarer
         if n >= 3.max(20 * df) && (got.is_empty() || ((d, s) == (got[0].0, got[0].1) && n * 20 >= got[0].3)) {
             got.push((d, s, cand, n));
@@ -94,13 +108,13 @@ fn common_word(c: &Connection, w: &str) -> R<bool> {
     Ok(c.query_row("select 1 from v where word=? and df>=3", [w], |_| Ok(())).optional()?.is_some())
 }
 
-fn respell(c: &Connection, t: &mut Term, notes: &mut Vec<String>) -> R<()> {
+fn respell(c: &Connection, t: &mut Term, notes: &mut Vec<String>, has_conv: bool, has_moved: bool) -> R<()> {
     let w = t.toks[0].clone();
-    if t.toks.len() > 1 || w.chars().count() < 4 || !w.chars().all(char::is_alphabetic) || t.df > 3 {
+    if t.toks.len() > 1 || w.chars().count() < 4 || !w.chars().all(char::is_alphabetic) || t.df > 5 {
         return Ok(());
     }
     let was = t.df;
-    let mut found = near(c, &w, was, None)?;
+    let mut found = near(c, &w, was, None, has_conv, has_moved)?;
     if found.is_empty() && was == 0 {
         // two words run together
         let chars: Vec<char> = w.chars().collect();
@@ -117,17 +131,25 @@ fn respell(c: &Connection, t: &mut Term, notes: &mut Vec<String>) -> R<()> {
     }
     let names = found.iter().map(|(x, n)| if *n > 0 { format!("'{x}' ({n} passages)") } else { format!("'{x}'") }).collect::<Vec<_>>().join(" or ");
     if was > 0 {
-        notes.push(format!("'{w}' is rare in the chat ({was} passages); it far more often has {names}: search that if it is the thing meant"));
+        // When a rare typo has an overwhelmingly common 1-edit match (>=50x), search both automatically!
+        if found[0].1 >= 50 * was {
+            for (x, _) in &found {
+                t.also(c, x, has_conv, has_moved)?;
+            }
+            notes.push(format!("'{w}' is rare ({was} passages); also searched {names}"));
+        } else {
+            notes.push(format!("'{w}' is rare in the chat ({was} passages); it far more often has {names}: search that if it is the thing meant"));
+        }
         return Ok(());
     }
     for (x, _) in &found {
-        t.also(c, x)?;
+        t.also(c, x, has_conv, has_moved)?;
     }
     notes.push(format!("'{w}' occurs nowhere in the chat; searched its nearest spelling there instead: {names}. Check the matches are the thing meant, and use the chat's spelling"));
     Ok(())
 }
 
-pub fn repair(c: &Connection, ts: &mut [Term], seen: &mut HashSet<String>, notes: &mut Vec<String>) -> R<()> {
+pub fn repair(c: &Connection, ts: &mut [Term], seen: &mut HashSet<String>, notes: &mut Vec<String>, has_conv: bool, has_moved: bool) -> R<()> {
     let mut joined: HashSet<usize> = HashSet::new();
     for k in 0..ts.len().saturating_sub(1) {
         // one name typed as two words: "job maxxer", "uni chat"
@@ -139,21 +161,21 @@ pub fn repair(c: &Connection, ts: &mut [Term], seen: &mut HashSet<String>, notes
         let one = if common_word(c, &j)? {
             vec![(j.clone(), 0)]
         } else if a.df.min(b.df) <= 50 && j.chars().count() >= 6 {
-            near(c, &j, 0, Some(1))?
+            near(c, &j, 0, Some(1), has_conv, has_moved)?
         } else {
             vec![]
         };
         if let Some((x, _)) = one.into_iter().next() {
             seen.insert(x.clone());
             let rare = if ts[k].df <= ts[k + 1].df { k } else { k + 1 };
-            ts[rare].also(c, &x)?;
+            ts[rare].also(c, &x, has_conv, has_moved)?;
             joined.insert(rare);
             notes.push(format!("also searched '{x}', which the chat writes as one word"));
         }
     }
     for (k, t) in ts.iter_mut().enumerate() {
         if !joined.contains(&k) {
-            respell(c, t, notes)?;
+            respell(c, t, notes, has_conv, has_moved)?;
         }
     }
     Ok(())

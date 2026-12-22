@@ -1,48 +1,97 @@
 //! `hippo2 mcp`: a stdio MCP server (newline-delimited JSON-RPC 2.0) with the
-//! read-only tools and memory_use. Reads go straight to the memory's SQLite
-//! file opened read-only: WAL lets readers run beside the daemon's writes, so
-//! no socket protocol is needed. memory_use changes which memory this server
-//! reads; the daemon sees the same call in the session log and files the
-//! session's turns there from then on. HIPPO2_MEMORY names the memory a
-//! session starts in, for a host that runs harnesses for a named memory.
+//! read-only tools (`recall`, `recent`, `open`, `around`, `timeline`, `day`,
+//! `grep`) and `memory_use` / `memory_move`.
+//!
+//! Keeps persistent read-only WAL connections per memory so SQLite's page
+//! cache and prepared statements stay hot across back-to-back tool calls.
 
 use crate::search::{Memory, split_args};
 use crate::store;
+use rusqlite::Connection;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{BufRead, Write};
 
 pub const RULES: &str = "\
 This server is the long-term memory: every past conversation kept word for word and searchable. Nothing in it is model-written.
 
-Tools: recall WORDS first (best and latest matches, the user's own messages, matches in tool output, the days the subject came up). Use words the chat itself would use: names, ids, file names. In the query: 'exact phrase' in quotes, // OTHER WORDS for a second search in one call, --on 2026-10-09 for one day, --from X --to Y for a range (dates or message ids), --kind user for only the user's messages, --new or --old for strong matches newest or oldest first. open IDS shows messages whole with the message before and the three after; several in one call. around ID, timeline WORDS, day DATE, grep REGEX.
+Tools:
+- `recent`: instant map of the newest sessions (time, harness, first & last message). First move for 'get caught up', 'what did we work on recently?', or finding a recent thread.
+- `recall`: hybrid conversation-first search (best + latest matches, the user's own messages, tool output, days the subject came up). Use crisp words the chat would use: names, ids, file names. Supports typed params (`from`, `to`, `on`, `kind`, `order`, `n`, `memory`) AND inline flags (`'exact phrase'`, `//` for a second search in one call, `--on DATE`, `--from X --to Y`, `--kind user`, `--new`, `--old`).
+- `open`: read full messages (plus message before and 3 after) when a `recall` hit is a `[part]` or one-line match.
+- `around`: one-line skim of k messages either side of a message, tool traffic included.
+- `timeline`: each day a subject came up with that day's best match.
+- `day`: one day's conversation, one line per message.
+- `grep`: case-insensitive regex search (newest first), supporting `from`, `to`, `on`, `kind`, `n`, `memory`. Best for exact identifiers, commit hashes, URLs, or config keys.
 
-Memories: this session files to memory '{memory}' and reads from it until memory_use(name) is called; after that both its new turns and its reads use that memory. Call memory_use when the user names the memory to work in (for example tutor or jobs), and again whenever they switch. If turns went to the wrong memory, memory_move(from_id, to_id, memory) refiles them.
+Memories: this session files to memory '{memory}' and reads from it until `memory_use(name)` is called. Available memories: {memories}. Any read tool also accepts an optional `memory` parameter to peek another memory read-only without changing where this session files. Use `memory_move(from_id, to_id, memory)` if turns went to the wrong memory.
 
 How to answer from memory:
 1. If the recent thread holds the answer whole, answer with no tool call.
-2. Otherwise recall once, then open the one to three messages the answer rests on in one call. State ids, names, numbers, dates and quotes only as read.
-3. A spelling line means near spellings were searched: answer about the one the matches show. A renamed subject: give the current name and say it was renamed.
-4. The latest word wins. Read the newest matches and what follows the opened message; keep planned, built, pushed, merged, deployed and verified apart.
-5. A named time means search inside it and answer about that time.
-6. If little turns up, try other words or a date range; if the chat does not support the premise, say so. Never guess.
-7. Answer only what was asked, in one to three sentences; no message ids, no extra facts.";
+2. For recent context/catch-up, call `recent`. For facts/decisions/history, call `recall` once; top hits already include rich context so only call `open` if the hit you rely on is truncated (`[part]`) or a one-liner.
+3. State ids, names, numbers, dates and quotes only as read.
+4. A spelling line means near spellings were searched: verify the matches are the thing meant. A renamed subject: give the current name and note it was renamed.
+5. The latest word wins. Check LATEST MATCHES and follow-ups; distinguish planned, built, pushed, merged, deployed and verified.
+6. A named time means search inside it and answer about that time.
+7. If little turns up, try synonyms or check a cross-memory hint; if the chat does not support the premise, say so. Never guess.";
 
 fn tools() -> Value {
     let s = |props: Value, req: &[&str]| json!({"type": "object", "properties": props, "required": req});
     let mut list = json!([
-        {"name": "recall", "description": "Search the whole conversation history. First move for anything not in the recent thread.",
-         "inputSchema": s(json!({"query": {"type": "string", "description": "Words, 'exact phrases', options (--on DATE, --from X --to Y, --kind user, --new, --old), // for a second search"}}), &["query"])},
-        {"name": "open", "description": "Messages whole, each with the message before and the three after.",
-         "inputSchema": s(json!({"ids": {"type": "array", "items": {"type": "integer"}}, "at": {"type": "integer", "description": "character offset to continue a long message"}}), &["ids"])},
+        {"name": "recall", "description": "Search the conversation history. First move for anything not in the recent thread.",
+         "inputSchema": s(json!({
+             "query": {"type": "string", "description": "Words, 'exact phrases', or // for a second search in one call. Inline flags (--on, --from, --to, --kind, --new, --old) also work."},
+             "from": {"type": "string", "description": "Optional start date (YYYY-MM-DD) or message id"},
+             "to": {"type": "string", "description": "Optional end date (YYYY-MM-DD) or message id"},
+             "on": {"type": "string", "description": "Optional single date (YYYY-MM-DD)"},
+             "kind": {"type": "string", "description": "Optional comma-separated kinds (e.g. 'user', 'talk', 'tool,result')"},
+             "order": {"type": "string", "enum": ["best", "new", "old"], "description": "Sort order for results (default 'best')"},
+             "n": {"type": "integer", "description": "Number of best matches (default 5)"},
+             "memory": {"type": "string", "description": "Optional memory to peek read-only (e.g. 'researcher') without switching this session's filing memory"}
+         }), &["query"])},
+        {"name": "recent", "description": "Fast map of the newest sessions (timestamps, harness, first & last message). Best first move to get caught up or locate a recent thread.",
+         "inputSchema": s(json!({
+             "hours": {"type": "integer", "description": "Look back this many hours (default 72; 0 for all time)"},
+             "limit": {"type": "integer", "description": "Max sessions to show (default 15, max 40)"},
+             "memory": {"type": "string", "description": "Optional memory to peek read-only"}
+         }), &[])},
+        {"name": "open", "description": "Read messages whole, each with the message before and the three after.",
+         "inputSchema": s(json!({
+             "ids": {"type": "array", "items": {"type": "integer"}},
+             "at": {"type": "integer", "description": "character offset to continue a long message"},
+             "memory": {"type": "string", "description": "Optional memory to read from"}
+         }), &["ids"])},
         {"name": "around", "description": "A one-line skim of the k messages either side of a message, tool traffic included.",
-         "inputSchema": s(json!({"id": {"type": "integer"}, "k": {"type": "integer"}}), &["id"])},
+         "inputSchema": s(json!({
+             "id": {"type": "integer"},
+             "k": {"type": "integer"},
+             "memory": {"type": "string", "description": "Optional memory to read from"}
+         }), &["id"])},
         {"name": "timeline", "description": "Each day a subject came up, with that day's best match.",
-         "inputSchema": s(json!({"query": {"type": "string"}}), &["query"])},
+         "inputSchema": s(json!({
+             "query": {"type": "string"},
+             "from": {"type": "string", "description": "Optional start date (YYYY-MM-DD)"},
+             "to": {"type": "string", "description": "Optional end date (YYYY-MM-DD)"},
+             "memory": {"type": "string", "description": "Optional memory to peek read-only"}
+         }), &["query"])},
         {"name": "day", "description": "One day's conversation, one line a message.",
-         "inputSchema": s(json!({"date": {"type": "string", "description": "YYYY-MM-DD"}, "page": {"type": "integer"}, "all": {"type": "boolean", "description": "include tool calls and output"}}), &["date"])},
-        {"name": "grep", "description": "Messages matching a regular expression (case-insensitive), newest first.",
-         "inputSchema": s(json!({"pattern": {"type": "string"}}), &["pattern"])},
-        {"name": "memory_use", "description": "Switch this session to a named memory (main, tutor, jobs, ...): its turns are filed there and reads come from there until switched again. Created if new.",
+         "inputSchema": s(json!({
+             "date": {"type": "string", "description": "YYYY-MM-DD"},
+             "page": {"type": "integer"},
+             "all": {"type": "boolean", "description": "include tool calls and output"},
+             "memory": {"type": "string", "description": "Optional memory to read from"}
+         }), &["date"])},
+        {"name": "grep", "description": "Messages matching a regular expression (case-insensitive), newest first. Accelerated for literal identifiers/phrases.",
+         "inputSchema": s(json!({
+             "pattern": {"type": "string"},
+             "from": {"type": "string", "description": "Optional start date (YYYY-MM-DD) or message id"},
+             "to": {"type": "string", "description": "Optional end date (YYYY-MM-DD) or message id"},
+             "on": {"type": "string", "description": "Optional single date (YYYY-MM-DD)"},
+             "kind": {"type": "string", "description": "Optional comma-separated kinds"},
+             "n": {"type": "integer", "description": "Max matches per section (default 12)"},
+             "memory": {"type": "string", "description": "Optional memory to peek read-only"}
+         }), &["pattern"])},
+        {"name": "memory_use", "description": "Switch this session to a named memory (main, researcher, ...): its turns are filed there and reads come from there until switched again. Created if new.",
          "inputSchema": s(json!({"name": {"type": "string", "description": "lower-case letters, digits, dashes"}}), &["name"])},
         {"name": "memory_move", "description": "Refile messages of one session that went to the wrong memory: from_id through to_id (ids as recall and open show them, in the memory this session reads) move to the named memory. The move is recorded as an event; nothing is deleted.",
          "inputSchema": s(json!({"from_id": {"type": "integer"}, "to_id": {"type": "integer"}, "memory": {"type": "string", "description": "the memory to move them to"}}), &["from_id", "to_id", "memory"])}
@@ -56,7 +105,52 @@ fn tools() -> Value {
     list
 }
 
+/// Persistent read-only connection pool so SQLite's page cache and prepared
+/// statements survive across calls inside an MCP session.
+#[derive(Default)]
+pub struct Pool {
+    conns: HashMap<String, Connection>,
+}
+
+impl Pool {
+    fn get(&mut self, name: &str) -> Result<Option<&Connection>, String> {
+        if !self.conns.contains_key(name) {
+            match store::open_read(name) {
+                Ok(Some(c)) => {
+                    self.conns.insert(name.to_owned(), c);
+                }
+                Ok(None) => return Ok(None),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(self.conns.get(name))
+    }
+}
+
+fn push_typed_filters(args: &mut Vec<String>, a: &Value) {
+    for (field, flag) in [("on", "--on"), ("from", "--from"), ("to", "--to"), ("kind", "--kind")] {
+        if let Some(v) = a[field].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            args.push(flag.into());
+            args.push(v.to_owned());
+        }
+    }
+    if let Some(n) = a["n"].as_u64() {
+        args.push("--n".into());
+        args.push(n.to_string());
+    }
+    match a["order"].as_str() {
+        Some("new") => args.push("--new".into()),
+        Some("old") => args.push("--old".into()),
+        _ => {}
+    }
+}
+
 pub fn call(memory: &mut String, name: &str, a: &Value) -> Result<String, String> {
+    let mut pool = Pool::default();
+    call_with(&mut pool, memory, name, a)
+}
+
+pub fn call_with(pool: &mut Pool, memory: &mut String, name: &str, a: &Value) -> Result<String, String> {
     if name == "memory_use" {
         let to = a["name"].as_str().unwrap_or("").trim().to_lowercase();
         if !store::valid_name(&to) {
@@ -70,20 +164,76 @@ pub fn call(memory: &mut String, name: &str, a: &Value) -> Result<String, String
     if name == "memory_move" {
         return check_move(memory, a);
     }
-    let c = match store::open_read(memory) {
-        Ok(Some(c)) => c,
-        Ok(None) => return Ok(format!("memory '{memory}' holds nothing yet")),
-        Err(e) => return Err(e.to_string()),
+
+    let explicit_mem = a["memory"].as_str().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+    let target = match explicit_mem.as_deref() {
+        Some(m) => {
+            if !store::valid_name(m) {
+                return Err(format!("'{m}' is not a memory name: lower-case letters, digits and dashes"));
+            }
+            m
+        }
+        None => memory.as_str(),
     };
-    let m = Memory { c: &c, spell: std::env::var("HIPPO2_OFF").map_or(true, |v| !v.split(',').any(|x| x == "spell")) };
-    let q = |k: &str| split_args(a[k].as_str().unwrap_or(""));
+    let spell = std::env::var("HIPPO2_OFF").map_or(true, |v| !v.split(',').any(|x| x == "spell"));
+
+    if name == "recall" {
+        let raw_q = a["query"].as_str().unwrap_or("");
+        let mut qargs = split_args(raw_q);
+        push_typed_filters(&mut qargs, a);
+        let (mut out, strong) = match pool.get(target)? {
+            Some(c) => Memory::new(c, spell).recall(qargs).map_err(|e| format!("recall could not do that ({e})"))?,
+            None => (format!("memory '{target}' holds nothing yet\n"), 0),
+        };
+        // If active memory had 0 strong matches and no explicit memory was requested,
+        // peek other existing memories in ~1-2ms and hint if another memory holds the answer!
+        if strong == 0 && explicit_mem.is_none() && !raw_q.trim().is_empty() {
+            let mut hints = Vec::new();
+            for other in store::memories() {
+                if other == target {
+                    continue;
+                }
+                if let Ok(Some(oc)) = pool.get(&other)
+                    && let Ok(n) = Memory::new(oc, false).quick_hits(raw_q)
+                    && n > 0
+                {
+                    hints.push(format!("{n} strong matches in memory '{other}'"));
+                }
+            }
+            if !hints.is_empty() {
+                out.push_str(&format!("(hint: {} — call recall with memory='NAME' to peek read-only)\n", hints.join("; ")));
+            }
+        }
+        return Ok(out);
+    }
+
+    let Some(c) = pool.get(target)? else {
+        return Ok(format!("memory '{target}' holds nothing yet"));
+    };
+    let m = Memory::new(c, spell);
     let r = match name {
-        "recall" => m.recall(q("query")),
+        "recent" => {
+            let hours = a["hours"].as_i64().unwrap_or(72);
+            let limit = a["limit"].as_u64().unwrap_or(15) as usize;
+            m.recent(hours, limit)
+        }
         "open" => m.open(&a["ids"].as_array().map(|v| v.iter().filter_map(Value::as_i64).collect::<Vec<_>>()).unwrap_or_default(), a["at"].as_u64().unwrap_or(0) as usize),
         "around" => m.around(a["id"].as_i64().unwrap_or(0), a["k"].as_u64().unwrap_or(5) as usize),
-        "timeline" => m.timeline(q("query")),
+        "timeline" => {
+            let mut qargs = split_args(a["query"].as_str().unwrap_or(""));
+            push_typed_filters(&mut qargs, a);
+            m.timeline(qargs)
+        }
         "day" => m.day(a["date"].as_str().unwrap_or(""), a["page"].as_u64().unwrap_or(1) as usize, a["all"].as_bool().unwrap_or(false)),
-        "grep" => m.grep(vec![a["pattern"].as_str().unwrap_or("").to_owned()]),
+        "grep" => {
+            let mut gargs = Vec::new();
+            push_typed_filters(&mut gargs, a);
+            let pat = a["pattern"].as_str().unwrap_or("");
+            if !pat.is_empty() {
+                gargs.push(pat.to_owned());
+            }
+            m.grep(gargs)
+        }
         _ => return Err(format!("no such tool: {name}")),
     };
     r.map_err(|e| format!("{name} could not do that ({e})"))
@@ -207,6 +357,7 @@ fn starting_memory() -> String {
 
 pub fn serve() -> std::io::Result<()> {
     let mut memory = starting_memory();
+    let mut pool = Pool::default();
     let stdin = std::io::stdin().lock();
     let mut out = std::io::stdout().lock();
     for line in stdin.lines() {
@@ -215,15 +366,19 @@ pub fn serve() -> std::io::Result<()> {
         let Some(id) = req.get("id").cloned() else { continue }; // a notification
         let p = &req["params"];
         let reply = match req["method"].as_str().unwrap_or("") {
-            "initialize" => json!({"result": {
-                "protocolVersion": p["protocolVersion"].as_str().unwrap_or("2025-06-18"),
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "hippo2", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": RULES.replace("{memory}", &memory)}}),
+            "initialize" => {
+                let mems = store::memories();
+                let mem_list = if mems.is_empty() { memory.clone() } else { mems.join(", ") };
+                json!({"result": {
+                    "protocolVersion": p["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "hippo2", "version": env!("CARGO_PKG_VERSION")},
+                    "instructions": RULES.replace("{memory}", &memory).replace("{memories}", &mem_list)}})
+            }
             "ping" => json!({"result": {}}),
             "tools/list" => json!({"result": {"tools": tools()}}),
             "tools/call" => {
-                let (text, err) = match call(&mut memory, p["name"].as_str().unwrap_or(""), &p["arguments"]) {
+                let (text, err) = match call_with(&mut pool, &mut memory, p["name"].as_str().unwrap_or(""), &p["arguments"]) {
                     Ok(t) => (t, false),
                     Err(t) => (t, true),
                 };
@@ -275,18 +430,15 @@ mod tests {
         .unwrap();
         drop(c);
 
-        // LIBRI_SESSION hits core_sessions.memory when no assignment exists.
         assert_eq!(resumed_memory_from(&db, Some("ses_tutor"), None, None).as_deref(), Some("tutor"));
         assert_eq!(
             starting_memory_with(None, || resumed_memory_from(&db, Some("ses_tutor"), None, None)),
             "tutor"
         );
-        // HIPPO2_MEMORY overrides LIBRI_SESSION.
         assert_eq!(
             starting_memory_with(Some("Jobs"), || resumed_memory_from(&db, Some("ses_tutor"), None, None)),
             "jobs"
         );
-        // Invalid or null core_sessions.memory is ignored and falls back to CLAUDE_CODE_SESSION_ID or main.
         assert_eq!(resumed_memory_from(&db, Some("ses_bad"), None, None), None);
         assert_eq!(resumed_memory_from(&db, Some("ses_none"), None, None), None);
         assert_eq!(
@@ -298,7 +450,6 @@ mod tests {
             "main"
         );
 
-        // An assignment for LIBRI_SESSION overrides core_sessions.memory.
         let c = Connection::open(&db).unwrap();
         c.execute(
             "insert into assignments values(?,?,?,?,?,?)",
@@ -317,9 +468,7 @@ mod tests {
             "main"
         );
 
-        // CLAUDE_CODE_SESSION_ID alone still resolves from assignments.
         assert_eq!(resumed_memory_from(&db, None, None, Some("claude_1")).as_deref(), Some("jobs"));
-        // Older state.db without core_sessions.memory fails over gracefully.
         let legacy_db = dir.join("legacy.db");
         let c = Connection::open(&legacy_db).unwrap();
         c.execute_batch(
@@ -368,7 +517,6 @@ mod tests {
         let core = crate::libri_core::Core::new(sock.clone(), "secret-tok".into());
         let body = r#"{"session":{"id":"ses_1","cwd":"/w","labels":{"memory":"tutor"}},"cursor":"0001"}"#.to_owned();
 
-        // Even before state.db exists, live core GET /v1/sessions/{id} resolves labels.memory.
         let server = serve_once(&sock, body.clone());
         assert_eq!(
             starting_memory_with(None, || resumed_memory_from(&db, Some("ses_1"), Some(&core), None)),
@@ -378,7 +526,6 @@ mod tests {
         assert!(req.starts_with("GET /v1/sessions/ses_1 HTTP/1.1\r\n"));
         assert!(req.contains("Authorization: Bearer secret-tok\r\n"));
 
-        // With state.db present but no core_sessions row yet, live core still resolves labels.memory.
         let c = Connection::open(&db).unwrap();
         c.execute_batch(crate::ingest::STATE_SCHEMA).unwrap();
         drop(c);
@@ -386,7 +533,6 @@ mod tests {
         assert_eq!(resumed_memory_from(&db, Some("ses_1"), Some(&core), None).as_deref(), Some("tutor"));
         server.join().unwrap();
 
-        // Unreachable core socket falls back to core_sessions.memory in state.db.
         let unreachable = crate::libri_core::Core::new(dir.join("missing.sock"), "secret-tok".into());
         let c = Connection::open(&db).unwrap();
         c.execute(
@@ -400,7 +546,6 @@ mod tests {
             Some("jobs")
         );
 
-        // An existing assignment for LIBRI_SESSION takes precedence over the live core label.
         let c = Connection::open(&db).unwrap();
         c.execute(
             "insert into assignments values(?,?,?,?,?,?)",
@@ -414,5 +559,15 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn typed_filters_translate_to_search_flags() {
+        let mut args = vec!["hob".into(), "ptz".into()];
+        push_typed_filters(
+            &mut args,
+            &json!({"from": "2026-12-01", "to": "2026-12-21", "kind": "user", "order": "new", "n": 8}),
+        );
+        assert_eq!(args, vec!["hob", "ptz", "--from", "2026-12-01", "--to", "2026-12-21", "--kind", "user", "--n", "8", "--new"]);
     }
 }
