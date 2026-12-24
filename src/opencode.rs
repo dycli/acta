@@ -21,7 +21,10 @@ use crate::ingest::{Record, Table, home_dir, text_of, tool_record};
 use crate::store::Message;
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, SystemTime};
 
 pub struct OpenCode {
     pub root: PathBuf,
@@ -29,6 +32,22 @@ pub struct OpenCode {
 
 /// Rows younger than this are left for the next pass.
 const SETTLE_MS: i64 = 5000;
+
+type FileSig = (u64, Option<SystemTime>);
+type SeenEntry = (i64, FileSig, Option<FileSig>);
+static SEEN: LazyLock<Mutex<HashMap<PathBuf, SeenEntry>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn file_sig(path: &Path) -> Option<FileSig> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+fn is_settled(sig: &FileSig, wal: &Option<FileSig>) -> bool {
+    let newest = [sig.1, wal.and_then(|w| w.1)].into_iter().flatten().max();
+    let Some(t) = newest else { return false };
+    let Ok(age) = SystemTime::now().duration_since(t) else { return false };
+    age >= Duration::from_millis((SETTLE_MS + 2000) as u64)
+}
 
 impl OpenCode {
     pub fn default_root() -> PathBuf {
@@ -71,17 +90,32 @@ impl Table for OpenCode {
     }
 
     fn read(&self, db: &Path, cursor: i64, out: &mut Vec<Record>) -> rusqlite::Result<i64> {
+        let sig = file_sig(db);
+        let wal = file_sig(&PathBuf::from(format!("{}-wal", db.display())));
+        if let Some(s) = sig
+            && is_settled(&s, &wal)
+            && SEEN.lock().ok().is_some_and(|m| m.get(db) == Some(&(cursor, s, wal)))
+        {
+            return Ok(cursor);
+        }
         let c = open(db)?;
         c.busy_timeout(std::time::Duration::from_secs(5))?;
         let settled = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64) - SETTLE_MS;
         // The earlier release also has a session_message table; session_v2 marks the current one.
-        if has_table(&c, "session_v2")? {
-            read_current(&c, cursor, settled, out)
+        let next = if has_table(&c, "session_v2")? {
+            read_current(&c, cursor, settled, out)?
         } else if has_table(&c, "message")? {
-            read_stable(&c, cursor, settled, out)
+            read_stable(&c, cursor, settled, out)?
         } else {
-            Ok(cursor)
+            cursor
+        };
+        if let Some(s) = sig
+            && is_settled(&s, &wal)
+            && let Ok(mut m) = SEEN.lock()
+        {
+            m.insert(db.to_path_buf(), (next, s, wal));
         }
+        Ok(next)
     }
 }
 

@@ -29,6 +29,8 @@ pub struct Record {
     /// Set when this record is the session's call to memory_use: the memory
     /// this message and everything after it in the session files to.
     pub route: Option<String>,
+    /// Whether `route` may create a brand-new memory database.
+    pub route_create: bool,
     /// Set when this record is the session's call to memory_move.
     pub moving: Option<Move>,
     /// The folder the session runs in, when its log says so.
@@ -37,7 +39,7 @@ pub struct Record {
 
 impl Record {
     pub fn new(message: Message) -> Record {
-        Record { message, route: None, moving: None, directory: None }
+        Record { message, route: None, route_create: false, moving: None, directory: None }
     }
 }
 
@@ -211,7 +213,9 @@ impl Ingest {
         }
         // As for the memories: in WAL mode a power cut loses at most the last
         // commits, which the next pass reads again. FULL would fsync once per file.
-        state.execute_batch("pragma synchronous=normal")?;
+        state.execute_batch(
+            "pragma synchronous=normal; pragma wal_autocheckpoint=4000; pragma journal_size_limit=16777216;",
+        )?;
         let files = state
             .prepare("select path, pos, head from files")?
             .query_map([], |r| Ok((PathBuf::from(r.get::<_, String>(0)?), (r.get::<_, i64>(1)? as u64, r.get(2)?))))?
@@ -265,7 +269,14 @@ impl Ingest {
         }
         let session = r.message.session.clone();
         // A session not yet routed that runs in a routed folder goes to that folder's memory.
-        let route = r.route.filter(|n| store::valid_name(n)).or_else(|| {
+        let explicit = r.route.filter(|n| {
+            store::valid_name(n)
+                && (r.route_create
+                    || n == DEFAULT_MEMORY
+                    || self.writers.contains_key(n)
+                    || store::memory_path(n).exists())
+        });
+        let route = explicit.or_else(|| {
             if self.routes.contains_key(&session) {
                 return None;
             }
@@ -285,20 +296,20 @@ impl Ingest {
         self.writer(&memory)?.add(&host, &r.message)
     }
 
-    /// Commit the memories, then the events and the position reached.
-    fn commit(&mut self, position: Option<(&Path, u64, &[u8])>) -> rusqlite::Result<()> {
-        self.commit_at(position, None)
+    /// Commit the memories, then the events and any file positions reached.
+    fn commit_positions(&mut self, positions: &[(PathBuf, u64, Vec<u8>)]) -> rusqlite::Result<()> {
+        self.commit_at(positions, None)
     }
 
-    /// Commit the memories, then the state: a file's position or a core's
+    /// Commit the memories, then the state: updated file positions or a core's
     /// cursor with what else was read.
-    fn commit_at(&mut self, position: Option<(&Path, u64, &[u8])>, cursor: Option<(&Path, &str)>) -> rusqlite::Result<()> {
+    fn commit_at(&mut self, positions: &[(PathBuf, u64, Vec<u8>)], cursor: Option<(&Path, &str)>) -> rusqlite::Result<()> {
         for w in self.writers.values_mut() {
             w.commit()?;
         }
         let tx = self.state.transaction()?;
-        if let Some((path, pos, head)) = position {
-            tx.execute("insert or replace into files values(?,?,?)", params![path.to_string_lossy(), pos as i64, head])?;
+        for (path, pos, head) in positions {
+            tx.execute("insert or replace into files values(?,?,?)", params![path.to_string_lossy(), *pos as i64, head])?;
         }
         if let Some((socket, cursor)) = cursor {
             tx.execute("insert or replace into core_cursors values(?,?)", params![socket.to_string_lossy(), cursor])?;
@@ -444,8 +455,10 @@ impl Ingest {
                             r.directory = Some(known.cwd.clone());
                             if !r.route.as_deref().is_some_and(store::valid_name)
                                 && !self.routes.contains_key(&session)
+                                && known.memory.is_some()
                             {
                                 r.route = known.memory.clone();
+                                r.route_create = true;
                             }
                             if self.file(r)? {
                                 done.messages += 1;
@@ -459,7 +472,7 @@ impl Ingest {
                 }
             }
             done.files = 1;
-            self.commit_at(None, Some((&key, &last)))?;
+            self.commit_at(&[], Some((&key, &last)))?;
             self.cursors.insert(key.clone(), last);
             if !full {
                 return Ok(done);
@@ -488,8 +501,11 @@ impl Ingest {
 
     /// Take in whatever the log files have gained since the last pass.
     fn pass_lines(&mut self, format: &dyn Format) -> rusqlite::Result<Pass> {
+        const FLUSH_MESSAGES: u64 = 500;
         let mut done = Pass::default();
         let mut records = Vec::new();
+        let mut pending: Vec<(PathBuf, u64, Vec<u8>)> = Vec::new();
+        let mut pending_msgs: u64 = 0;
         for path in format.files() {
             let Ok(meta) = std::fs::metadata(&path) else { continue };
             let size = meta.len();
@@ -535,6 +551,7 @@ impl Ingest {
                             }
                             if self.file(r)? {
                                 done.messages += 1;
+                                pending_msgs += 1;
                             }
                         }
                         line.clear();
@@ -545,18 +562,32 @@ impl Ingest {
                 }
             }
             if pos != start || now != head {
-                // Commit file by file: the memories first, then the offset.
-                self.commit(Some((&path, pos, &now)))?;
-                self.files.insert(path.clone(), (pos, now));
+                pending.push((path, pos, now));
                 done.files += 1;
                 done.bytes += pos.saturating_sub(start);
+                if pending_msgs >= FLUSH_MESSAGES {
+                    self.commit_positions(&pending)?;
+                    for (p, pos, head) in pending.drain(..) {
+                        self.files.insert(p, (pos, head));
+                    }
+                    pending_msgs = 0;
+                }
+            }
+        }
+        if !pending.is_empty() {
+            self.commit_positions(&pending)?;
+            for (p, pos, head) in pending {
+                self.files.insert(p, (pos, head));
             }
         }
         Ok(done)
     }
 
     fn pass_table(&mut self, table: &dyn Table) -> rusqlite::Result<Pass> {
+        const FLUSH_MESSAGES: u64 = 500;
         let mut done = Pass::default();
+        let mut pending: Vec<(PathBuf, u64, Vec<u8>)> = Vec::new();
+        let mut pending_msgs: u64 = 0;
         for db in table.databases() {
             if let Some(session) = table.session(&db)
                 && (self.handles.contains(&session) || self.libri.as_ref().is_some_and(|l| l.holds(&session)))
@@ -579,12 +610,25 @@ impl Ingest {
             for r in records {
                 if self.file(r)? {
                     done.messages += 1;
+                    pending_msgs += 1;
                 }
             }
             if next != cursor {
-                self.commit(Some((&db, next as u64, &[])))?;
-                self.files.insert(db.clone(), (next as u64, vec![]));
+                pending.push((db, next as u64, vec![]));
                 done.files += 1;
+                if pending_msgs >= FLUSH_MESSAGES {
+                    self.commit_positions(&pending)?;
+                    for (p, pos, head) in pending.drain(..) {
+                        self.files.insert(p, (pos, head));
+                    }
+                    pending_msgs = 0;
+                }
+            }
+        }
+        if !pending.is_empty() {
+            self.commit_positions(&pending)?;
+            for (p, pos, head) in pending {
+                self.files.insert(p, (pos, head));
             }
         }
         Ok(done)
@@ -592,7 +636,7 @@ impl Ingest {
 
     /// Commit what `file` took in outside a pass (the backfill).
     pub fn finish(&mut self) -> rusqlite::Result<()> {
-        let res = self.commit(None);
+        let res = self.commit_positions(&[]);
         if res.is_err() {
             self.rollback_batch();
         }
@@ -628,8 +672,17 @@ pub fn tool_effect(name: &str, args: &serde_json::Value) -> (Option<String>, Opt
 
 /// A tool call as a record: "name {arguments}", with what it means to hippo2.
 pub fn tool_record(message: Message, name: &str, args: &serde_json::Value) -> Record {
-    let (route, moving) = tool_effect(name, args);
-    Record { message, route, moving, directory: None }
+    let parsed;
+    let obj = match args.as_str() {
+        Some(s) => {
+            parsed = serde_json::from_str(s).unwrap_or_default();
+            &parsed
+        }
+        None => args,
+    };
+    let (route, moving) = tool_effect(name, obj);
+    let route_create = obj["create"].as_bool().unwrap_or(false);
+    Record { message, route, route_create, moving, directory: None }
 }
 
 #[cfg(test)]
@@ -954,6 +1007,7 @@ mod store_tests {
                 text: "dirty routed message".into(),
             },
             route: Some("tutor".into()),
+            route_create: false,
             moving: None,
             directory: None,
         })

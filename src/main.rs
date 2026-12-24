@@ -25,7 +25,7 @@ mod vibe;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
-hippo2 serve [--interval SECONDS]   watch the harness logs and file new messages (default every 1 s)
+hippo2 serve [--interval SECONDS]   watch the harness logs and file new messages (default every 3 s)
 hippo2 ingest                       one ingest pass, then exit
 hippo2 backfill DIR                 import the harness history only the old hippo store DIR still holds (once)
 hippo2 mcp                          MCP server on stdio
@@ -63,7 +63,7 @@ fn parse_memory(a: &mut Vec<String>) -> Result<String, String> {
 
 fn parse_interval(a: &[String]) -> Result<Duration, String> {
     let Some(k) = a.iter().position(|x| x == "--interval") else {
-        return Ok(Duration::from_secs(1));
+        return Ok(Duration::from_secs(3));
     };
     let raw = a.get(k + 1).ok_or_else(|| "--interval requires a positive number of seconds".to_owned())?;
     let secs: f64 = raw.parse().map_err(|_| format!("invalid --interval '{raw}': must be a finite positive number"))?;
@@ -245,7 +245,7 @@ mod tests {
 
     #[test]
     fn validates_serve_interval_flag() {
-        assert_eq!(parse_interval(&[]).unwrap(), Duration::from_secs(1));
+        assert_eq!(parse_interval(&[]).unwrap(), Duration::from_secs(3));
         assert_eq!(parse_interval(&["--interval".into(), "0.5".into()]).unwrap(), Duration::from_millis(500));
         for bad in ["0", "-1", "NaN", "inf", "-inf", "1e309", "abc"] {
             assert!(parse_interval(&["--interval".into(), bad.into()]).is_err(), "{bad} should fail");

@@ -142,7 +142,10 @@ impl Writer {
         let c = Connection::open(path)?;
         c.busy_timeout(std::time::Duration::from_secs(10))?;
         c.execute_batch(SCHEMA)?;
-        c.execute_batch("pragma synchronous=normal; pragma cache_size=-65536; pragma temp_store=memory;")?;
+        c.execute_batch(
+            "pragma synchronous=normal; pragma cache_size=-65536; pragma temp_store=memory; \
+             pragma wal_autocheckpoint=8000; pragma journal_size_limit=67108864;",
+        )?;
         ensure_conv_index(&c)?;
         Ok(Writer { c, words: HashMap::new(), in_tx: false, added: 0 })
     }

@@ -91,8 +91,11 @@ fn tools() -> Value {
              "n": {"type": "integer", "description": "Max matches per section (default 12)"},
              "memory": {"type": "string", "description": "Optional memory to peek read-only"}
          }), &["pattern"])},
-        {"name": "memory_use", "description": "Switch this session to a named memory (main, researcher, ...): its turns are filed there and reads come from there until switched again. Created if new.",
-         "inputSchema": s(json!({"name": {"type": "string", "description": "lower-case letters, digits, dashes"}}), &["name"])},
+        {"name": "memory_use", "description": "Switch this session to an existing named memory (main, researcher, ...): its turns are filed there and reads come from there until switched again. Pass create=true only to create a brand-new memory.",
+         "inputSchema": s(json!({
+             "name": {"type": "string", "description": "lower-case letters, digits, dashes"},
+             "create": {"type": "boolean", "description": "Must be true to create a new memory that does not yet exist (default false)"}
+         }), &["name"])},
         {"name": "memory_move", "description": "Refile messages of one session that went to the wrong memory: from_id through to_id (ids as recall and open show them, in the memory this session reads) move to the named memory. The move is recorded as an event; nothing is deleted.",
          "inputSchema": s(json!({"from_id": {"type": "integer"}, "to_id": {"type": "integer"}, "memory": {"type": "string", "description": "the memory to move them to"}}), &["from_id", "to_id", "memory"])}
     ]);
@@ -156,9 +159,17 @@ pub fn call_with(pool: &mut Pool, memory: &mut String, name: &str, a: &Value) ->
         if !store::valid_name(&to) {
             return Err(format!("'{to}' is not a memory name: lower-case letters, digits and dashes"));
         }
-        *memory = to;
         let known = store::memories();
-        let state = if known.contains(memory) { "existing" } else { "new; it is created when this session's next turn is filed" };
+        let create = a["create"].as_bool().unwrap_or(false);
+        let exists = to == crate::ingest::DEFAULT_MEMORY || known.contains(&to);
+        if !exists && !create {
+            let list = if known.is_empty() { "(none)".to_owned() } else { known.join(", ") };
+            return Err(format!(
+                "memory '{to}' does not exist (available: {list}). Pass create=true only if you intentionally want to create a new memory."
+            ));
+        }
+        *memory = to;
+        let state = if exists { "existing" } else { "new; it is created when this session's next turn is filed" };
         return Ok(format!("This session now files to and reads from memory '{memory}' ({state}). Memories: {}", known.join(", ")));
     }
     if name == "memory_move" {
@@ -183,7 +194,7 @@ pub fn call_with(pool: &mut Pool, memory: &mut String, name: &str, a: &Value) ->
         push_typed_filters(&mut qargs, a);
         let (mut out, strong) = match pool.get(target)? {
             Some(c) => Memory::new(c, spell).recall(qargs).map_err(|e| format!("recall could not do that ({e})"))?,
-            None => (format!("memory '{target}' holds nothing yet\n"), 0),
+            None => (missing_memory_msg(target) + "\n", 0),
         };
         // If active memory had 0 strong matches and no explicit memory was requested,
         // peek other existing memories in ~1-2ms and hint if another memory holds the answer!
@@ -208,7 +219,7 @@ pub fn call_with(pool: &mut Pool, memory: &mut String, name: &str, a: &Value) ->
     }
 
     let Some(c) = pool.get(target)? else {
-        return Ok(format!("memory '{target}' holds nothing yet"));
+        return Ok(missing_memory_msg(target));
     };
     let m = Memory::new(c, spell);
     let r = match name {
@@ -237,6 +248,15 @@ pub fn call_with(pool: &mut Pool, memory: &mut String, name: &str, a: &Value) ->
         _ => return Err(format!("no such tool: {name}")),
     };
     r.map_err(|e| format!("{name} could not do that ({e})"))
+}
+
+fn missing_memory_msg(target: &str) -> String {
+    let known = store::memories();
+    if known.is_empty() {
+        format!("memory '{target}' holds nothing yet")
+    } else {
+        format!("memory '{target}' does not exist (available: {})", known.join(", "))
+    }
 }
 
 /// The daemon carries out a move when it files this call from the session's
@@ -559,6 +579,42 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn memory_use_requires_create_for_unknown_memory() {
+        let dir = std::env::temp_dir().join(format!("hippo2-mcp-memuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("memories")).unwrap();
+        let _w = store::Writer::open_path(&dir.join("memories/main.db")).unwrap();
+        let _w2 = store::Writer::open_path(&dir.join("memories/researcher.db")).unwrap();
+        let prev = std::env::var_os("HIPPO2_HOME");
+        // SAFETY: test runs in isolation for this key; restored before exit.
+        unsafe { std::env::set_var("HIPPO2_HOME", &dir) };
+
+        let mut mem = "main".to_owned();
+        let err = call(&mut mem, "memory_use", &json!({"name": "scratch"})).unwrap_err();
+        assert!(err.contains("does not exist"));
+        assert!(err.contains("researcher"));
+        assert_eq!(mem, "main");
+
+        let ok_existing = call(&mut mem, "memory_use", &json!({"name": "researcher"})).unwrap();
+        assert!(ok_existing.contains("existing"));
+        assert_eq!(mem, "researcher");
+
+        let ok_create = call(&mut mem, "memory_use", &json!({"name": "scratch", "create": true})).unwrap();
+        assert!(ok_create.contains("new"));
+        assert_eq!(mem, "scratch");
+
+        let missing = call(&mut mem, "recent", &json!({"memory": "shop"})).unwrap();
+        assert!(missing.contains("does not exist"));
+        assert!(missing.contains("main"));
+
+        match prev {
+            Some(v) => unsafe { std::env::set_var("HIPPO2_HOME", v) },
+            None => unsafe { std::env::remove_var("HIPPO2_HOME") },
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

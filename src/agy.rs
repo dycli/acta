@@ -7,7 +7,7 @@
 //! internal system steps. Sessions run through Libri core carry the same brain
 //! UUID as their core handle and are skipped by `Ingest::file`.
 
-use crate::ingest::{Format, Record, home_dir, tool_effect, tool_record};
+use crate::ingest::{Format, Record, home_dir, tool_record};
 use crate::store::Message;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -93,9 +93,8 @@ impl Format for Agy {
                         let tool = unquote_str(&args["ToolName"]);
                         let inner_args = &args["Arguments"];
                         let eff_name = if server.is_empty() { tool.clone() } else { format!("{server}.{tool}") };
-                        let (route, moving) = tool_effect(&eff_name, inner_args);
                         let msg = message(n, "tool", format!("{eff_name} {inner_args}"));
-                        out.push(Record { message: msg, route, moving, directory: None });
+                        out.push(tool_record(msg, &eff_name, inner_args));
                     } else {
                         out.push(tool_record(message(n, "tool", format!("{name} {args}")), name, args));
                     }

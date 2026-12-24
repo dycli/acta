@@ -11,6 +11,11 @@ use crate::store::Message;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
+
+type SeenEntry = (i64, u64, Option<SystemTime>);
+static SEEN: LazyLock<Mutex<HashMap<PathBuf, SeenEntry>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub struct Vibe {
     pub root: PathBuf,
@@ -39,10 +44,23 @@ impl Table for Vibe {
     }
 
     fn read(&self, current_path: &Path, cursor: i64, out: &mut Vec<Record>) -> rusqlite::Result<i64> {
+        let sig = std::fs::metadata(current_path)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        if let Some((len, mtime)) = sig
+            && SEEN.lock().ok().is_some_and(|m| m.get(current_path) == Some(&(cursor, len, mtime)))
+        {
+            return Ok(cursor);
+        }
         let Ok(cur_bytes) = std::fs::read(current_path) else { return Ok(cursor) };
         let Ok(cur) = serde_json::from_slice::<Value>(&cur_bytes) else { return Ok(cursor) };
         let seq = cur["snapshot_sequence"].as_i64().unwrap_or(0);
         if seq <= 0 || seq == cursor {
+            if let Some((len, mtime)) = sig
+                && let Ok(mut m) = SEEN.lock()
+            {
+                m.insert(current_path.to_path_buf(), (cursor, len, mtime));
+            }
             return Ok(cursor);
         }
         let Some(sess_dir) = current_path.parent() else { return Ok(seq) };

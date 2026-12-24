@@ -7,7 +7,7 @@
 //! completed `tool_call_update` records. Subagent sessions are skipped via
 //! `summary.json`, and Libri-owned sessions match `core_sessions.handle`.
 
-use crate::ingest::{Record, Table, home_dir, text_of, tool_effect, tool_record};
+use crate::ingest::{Record, Table, home_dir, text_of, tool_record};
 use crate::store::Message;
 use serde_json::Value;
 use std::io::{BufRead, BufReader};
@@ -165,8 +165,7 @@ fn parse_updates<R: BufRead>(reader: R, fallback_session: &str, cwd: Option<&str
                 let mut rec = if name == "use_tool" {
                     let inner_name = input["tool"].as_str().or_else(|| input["name"].as_str()).unwrap_or("");
                     let inner_args = if !input["arguments"].is_null() { &input["arguments"] } else { &input["args"] };
-                    let (route, moving) = tool_effect(inner_name, inner_args);
-                    Record { message: msg, route, moving, directory: None }
+                    tool_record(msg, inner_name, inner_args)
                 } else {
                     tool_record(msg, name, input)
                 };
