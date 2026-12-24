@@ -30,26 +30,38 @@ pub fn from_micros(us: i64) -> Option<String> {
     Timestamp::from_microsecond(us).ok().map(stored)
 }
 
-fn zoned(utc: &str) -> Option<jiff::Zoned> {
+fn zoned_in(utc: &str, tz: &TimeZone) -> Option<jiff::Zoned> {
     let naive: jiff::civil::DateTime = utc.get(..19)?.parse().ok()?;
-    Some(naive.to_zoned(TimeZone::UTC).ok()?.with_time_zone(ZONE.clone()))
+    Some(naive.to_zoned(TimeZone::UTC).ok()?.with_time_zone(tz.clone()))
+}
+
+fn local_in(utc: &str, tz: &TimeZone) -> String {
+    zoned_in(utc, tz).map_or_else(|| utc.get(..16).unwrap_or(utc).replace('T', " "), |z| z.strftime("%Y-%m-%d %H:%M").to_string())
+}
+
+fn local_day_in(utc: &str, tz: &TimeZone) -> String {
+    zoned_in(utc, tz).map_or_else(|| utc.get(..10).unwrap_or(utc).to_owned(), |z| z.date().to_string())
+}
+
+fn day_range_in(day: &str, tz: &TimeZone) -> Option<(String, String)> {
+    let d: Date = day.parse().ok()?;
+    let start = |d: Date| Some(stored(d.to_zoned(tz.clone()).ok()?.timestamp()));
+    Some((start(d)?, start(d.checked_add(1.day()).ok()?)?))
 }
 
 /// A stored time as local "YYYY-MM-DD HH:MM".
 pub fn local(utc: &str) -> String {
-    zoned(utc).map_or_else(|| utc.get(..16).unwrap_or(utc).replace('T', " "), |z| z.strftime("%Y-%m-%d %H:%M").to_string())
+    local_in(utc, &ZONE)
 }
 
 /// The local day a stored time falls on, "YYYY-MM-DD".
 pub fn local_day(utc: &str) -> String {
-    zoned(utc).map_or_else(|| utc.get(..10).unwrap_or(utc).to_owned(), |z| z.date().to_string())
+    local_day_in(utc, &ZONE)
 }
 
 /// A local day "YYYY-MM-DD" as stored times: [start, end).
 pub fn day_range(day: &str) -> Option<(String, String)> {
-    let d: Date = day.parse().ok()?;
-    let start = |d: Date| Some(stored(d.to_zoned(ZONE.clone()).ok()?.timestamp()));
-    Some((start(d)?, start(d.checked_add(1.day()).ok()?)?))
+    day_range_in(day, &ZONE)
 }
 
 /// A local calendar month as stored UTC times: [start, end).
@@ -82,12 +94,6 @@ pub fn hours_ago(hours: i64) -> String {
 mod tests {
     use super::*;
 
-    // The tests pin the zone the household uses; days around a DST change are the hard case.
-    fn eastern() {
-        // SAFETY: tests set the same value; ZONE is read only after.
-        unsafe { std::env::set_var("HIPPO2_TZ", "America/New_York") };
-    }
-
     #[test]
     fn stores_utc() {
         assert_eq!(parse("2026-12-31T21:30:00-05:00").as_deref(), Some("2027-01-01T02:30:00"));
@@ -99,11 +105,13 @@ mod tests {
 
     #[test]
     fn groups_days_in_the_local_zone() {
-        eastern();
-        assert_eq!(local_day("2026-11-12T03:50:46"), "2026-11-11");
-        assert_eq!(local("2026-11-12T03:50:46"), "2026-11-11 22:50");
-        assert_eq!(day_range("2026-11-11"), Some(("2026-11-11T05:00:00".into(), "2026-11-12T05:00:00".into())));
+        // Test against America/New_York explicitly (days around a DST change are the hard case)
+        // without mutating process-wide env vars raced by parallel tests.
+        let ny = TimeZone::get("America/New_York").unwrap();
+        assert_eq!(local_day_in("2026-11-12T03:50:46", &ny), "2026-11-11");
+        assert_eq!(local_in("2026-11-12T03:50:46", &ny), "2026-11-11 22:50");
+        assert_eq!(day_range_in("2026-11-11", &ny), Some(("2026-11-11T05:00:00".into(), "2026-11-12T05:00:00".into())));
         // 2026-11-01 is 25 hours long in New York.
-        assert_eq!(day_range("2026-11-01"), Some(("2026-11-01T04:00:00".into(), "2026-11-02T05:00:00".into())));
+        assert_eq!(day_range_in("2026-11-01", &ny), Some(("2026-11-01T04:00:00".into(), "2026-11-02T05:00:00".into())));
     }
 }
