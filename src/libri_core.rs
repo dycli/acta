@@ -15,12 +15,12 @@
 //! for a session the core runs (a Claude Code transcript) are left out by
 //! the file readers and its turns are filed once, from here.
 //!
-//! Where: the socket is HIPPO2_LIBRI_CORE_SOCKET, by default
+//! Where: the socket is ACTA_LIBRI_CORE_SOCKET, by default
 //! libri-core/client.sock in $XDG_RUNTIME_DIR, else in /run/user/UID, as
 //! the core's own runtime folder is. The token is in the file
-//! HIPPO2_LIBRI_CORE_TOKEN_FILE, by default $HIPPO2_HOME/libri-core.token;
+//! ACTA_LIBRI_CORE_TOKEN_FILE, by default $ACTA_HOME/libri-core.token;
 //! the reader is on only where that file is. The owner makes one with
-//! `libri credential add hippo2 --scope read`.
+//! `libri credential add acta --scope read`.
 
 use crate::ingest::{Record, tool_record};
 use crate::store::Message;
@@ -74,9 +74,9 @@ impl Core {
     /// The core this host's settings name, or None where hippo2 has no token
     /// for one.
     pub fn discover() -> Option<Core> {
-        let token_file = std::env::var_os("HIPPO2_LIBRI_CORE_TOKEN_FILE").map(PathBuf::from).unwrap_or_else(|| crate::store::home().join("libri-core.token"));
+        let token_file = std::env::var_os("ACTA_LIBRI_CORE_TOKEN_FILE").map(PathBuf::from).unwrap_or_else(|| crate::store::home().join("libri-core.token"));
         let token = std::fs::read_to_string(token_file).ok()?.trim().to_owned();
-        let socket = std::env::var_os("HIPPO2_LIBRI_CORE_SOCKET").map(PathBuf::from).or_else(|| Some(runtime()?.join("libri-core/client.sock")))?;
+        let socket = std::env::var_os("ACTA_LIBRI_CORE_SOCKET").map(PathBuf::from).or_else(|| Some(runtime()?.join("libri-core/client.sock")))?;
         (!token.is_empty()).then_some(Core { socket, token })
     }
 

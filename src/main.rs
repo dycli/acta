@@ -1,4 +1,4 @@
-//! hippo2: a memory daemon. It reads harness session logs itself, keeps every
+//! acta: a memory daemon. It reads harness session logs itself, keeps every
 //! message verbatim in one SQLite file per memory, and serves read-only
 //! recall tools over MCP. No model is ever called.
 
@@ -25,26 +25,26 @@ mod vibe;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
-hippo2 serve [--interval SECONDS]   watch the harness logs and file new messages (default every 3 s)
-hippo2 ingest                       one ingest pass, then exit
-hippo2 backfill DIR                 import the harness history only the old hippo store DIR still holds (once)
-hippo2 mcp                          MCP server on stdio
-hippo2 memories                     list memories
-hippo2 reindex                      ensure conversation FTS5 indexes exist on all memories
-hippo2 [--memory NAME] recall WORDS | recent [HOURS] | open ID... | around ID [K] | timeline WORDS | day DATE | grep REGEX
+acta serve [--interval SECONDS]     watch the harness logs and file new messages (default every 3 s)
+acta ingest                         one ingest pass, then exit
+acta backfill DIR                   import the harness history only the old hippo store DIR still holds (once)
+acta mcp                            MCP server on stdio
+acta memories                       list memories
+acta reindex                        ensure conversation FTS5 indexes exist on all memories
+acta [--memory NAME] recall WORDS | recent [HOURS] | open ID... | around ID [K] | timeline WORDS | day DATE | grep REGEX
                                     the MCP tools from the command line (memory defaults to main)
-environment: HIPPO2_HOME (default ~/.local/share/hippo2); HIPPO2_TZ (days and times shown; default the system zone);
-             log locations HIPPO2_CLAUDE_PROJECTS (~/.claude/projects), HIPPO2_CODEX_HOME (~/.codex),
-             HIPPO2_OMP_SESSIONS (~/.omp/agent/sessions), HIPPO2_PI_SESSIONS (~/.pi/agent/sessions),
-             HIPPO2_OPENCODE_DATA (~/.local/share/opencode), HIPPO2_MUSE_SESSIONS (~/.local/share/muse/sessions),
-             HIPPO2_AGY_BRAIN (~/.gemini/antigravity-cli/brain), HIPPO2_DSH_SESSIONS (~/.dsh/sessions),
-             HIPPO2_GROK_SESSIONS (~/.grok/sessions), HIPPO2_VIBE_SESSIONS (~/.vibe/logs/session/unified),
-             HIPPO2_LIBRI_CONFIG (/etc/libri/libri.toml);
-             the Libri core: HIPPO2_LIBRI_CORE_SOCKET (libri-core/client.sock in $XDG_RUNTIME_DIR, else /run/user/UID), and
-             HIPPO2_LIBRI_CORE_TOKEN_FILE ($HIPPO2_HOME/libri-core.token), a read credential, without which it is not read;
-             HIPPO2_DIRECTORY_MEMORIES=FOLDER=MEMORY,... files sessions run in a folder (or below it) to that memory;
-             HIPPO2_MEMORY=NAME starts `hippo2 mcp` in that memory (set by a host such as Libri);
-             HIPPO2_OFF=NAME,... turns off readers (libri-core, claude-code, codex, omp, pi, opencode, muse, agy, dsh, grok, vibe, libri) or spelling repair (spell)";
+environment: ACTA_HOME (default ~/.local/share/acta); ACTA_TZ (days and times shown; default the system zone);
+             log locations ACTA_CLAUDE_PROJECTS (~/.claude/projects), ACTA_CODEX_HOME (~/.codex),
+             ACTA_OMP_SESSIONS (~/.omp/agent/sessions), ACTA_PI_SESSIONS (~/.pi/agent/sessions),
+             ACTA_OPENCODE_DATA (~/.local/share/opencode), ACTA_MUSE_SESSIONS (~/.local/share/muse/sessions),
+             ACTA_AGY_BRAIN (~/.gemini/antigravity-cli/brain), ACTA_DSH_SESSIONS (~/.dsh/sessions),
+             ACTA_GROK_SESSIONS (~/.grok/sessions), ACTA_VIBE_SESSIONS (~/.vibe/logs/session/unified),
+             ACTA_LIBRI_CONFIG (/etc/libri/libri.toml);
+             the Libri core: ACTA_LIBRI_CORE_SOCKET (libri-core/client.sock in $XDG_RUNTIME_DIR, else /run/user/UID), and
+             ACTA_LIBRI_CORE_TOKEN_FILE ($ACTA_HOME/libri-core.token), a read credential, without which it is not read;
+             ACTA_DIRECTORY_MEMORIES=FOLDER=MEMORY,... files sessions run in a folder (or below it) to that memory;
+             ACTA_MEMORY=NAME starts `acta mcp` in that memory (set by a host such as d2 or Libri);
+             ACTA_OFF=NAME,... turns off readers (libri-core, claude-code, codex, omp, pi, opencode, muse, agy, dsh, grok, vibe, libri) or spelling repair (spell)";
 
 fn parse_memory(a: &mut Vec<String>) -> Result<String, String> {
     let Some(k) = a.iter().position(|x| x == "--memory") else {
@@ -194,7 +194,7 @@ fn serve(interval: Duration) -> Result<(), String> {
 /// directory listing a pass; Libri's is added only where Libri is configured.
 fn sources() -> Vec<(&'static str, ingest::Source)> {
     use ingest::Source::{Lines, Table};
-    let off = std::env::var("HIPPO2_OFF").unwrap_or_default();
+    let off = std::env::var("ACTA_OFF").unwrap_or_default();
     let on = |name: &str| !off.split(',').any(|x| x == name);
     let mut out: Vec<(&'static str, ingest::Source)> = Vec::new();
     // First: the core's log names the harness sessions it runs, which the

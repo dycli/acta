@@ -1,4 +1,4 @@
-//! `hippo2 mcp`: a stdio MCP server (newline-delimited JSON-RPC 2.0) with the
+//! `acta mcp`: a stdio MCP server (newline-delimited JSON-RPC 2.0) with the
 //! read-only tools (`recall`, `recent`, `open`, `around`, `timeline`, `day`,
 //! `grep`) and `memory_use` / `memory_move`.
 //!
@@ -186,7 +186,7 @@ pub fn call_with(pool: &mut Pool, memory: &mut String, name: &str, a: &Value) ->
         }
         None => memory.as_str(),
     };
-    let spell = std::env::var("HIPPO2_OFF").map_or(true, |v| !v.split(',').any(|x| x == "spell"));
+    let spell = std::env::var("ACTA_OFF").map_or(true, |v| !v.split(',').any(|x| x == "spell"));
 
     if name == "recall" {
         let raw_q = a["query"].as_str().unwrap_or("");
@@ -367,11 +367,11 @@ fn starting_memory_with(named: Option<&str>, resumed: impl FnOnce() -> Option<St
         .unwrap_or_else(|| crate::ingest::DEFAULT_MEMORY.to_owned())
 }
 
-/// The memory a host that runs the harness names for it (HIPPO2_MEMORY: Libri
-/// sets it for a named memory's chat and workers), else the one a resumed or
-/// labelled session belongs to, else main.
+/// The memory a host that runs the harness names for it (ACTA_MEMORY: d2 or
+/// Libri sets it for a named memory's chat and workers), else the one a resumed
+/// or labelled session belongs to, else main.
 fn starting_memory() -> String {
-    let named = std::env::var("HIPPO2_MEMORY").ok();
+    let named = std::env::var("ACTA_MEMORY").ok();
     starting_memory_with(named.as_deref(), resumed_memory)
 }
 
@@ -392,7 +392,7 @@ pub fn serve() -> std::io::Result<()> {
                 json!({"result": {
                     "protocolVersion": p["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "hippo2", "version": env!("CARGO_PKG_VERSION")},
+                    "serverInfo": {"name": "acta", "version": env!("CARGO_PKG_VERSION")},
                     "instructions": RULES.replace("{memory}", &memory).replace("{memories}", &mem_list)}})
             }
             "ping" => json!({"result": {}}),
@@ -422,7 +422,7 @@ mod tests {
 
     #[test]
     fn resolves_starting_and_resumed_memory_from_core_sessions_and_assignments() {
-        let dir = std::env::temp_dir().join(format!("hippo2-test-mcp-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("acta-test-mcp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("state.db");
@@ -508,7 +508,7 @@ mod tests {
         use std::io::Read;
         use std::os::unix::net::UnixListener;
 
-        let dir = std::env::temp_dir().join(format!("hippo2-mcp-core-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("acta-mcp-core-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let sock = dir.join("c.sock");
@@ -583,14 +583,14 @@ mod tests {
 
     #[test]
     fn memory_use_requires_create_for_unknown_memory() {
-        let dir = std::env::temp_dir().join(format!("hippo2-mcp-memuse-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("acta-mcp-memuse-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("memories")).unwrap();
         let _w = store::Writer::open_path(&dir.join("memories/main.db")).unwrap();
         let _w2 = store::Writer::open_path(&dir.join("memories/researcher.db")).unwrap();
-        let prev = std::env::var_os("HIPPO2_HOME");
+        let prev = std::env::var_os("ACTA_HOME");
         // SAFETY: test runs in isolation for this key; restored before exit.
-        unsafe { std::env::set_var("HIPPO2_HOME", &dir) };
+        unsafe { std::env::set_var("ACTA_HOME", &dir) };
 
         let mut mem = "main".to_owned();
         let err = call(&mut mem, "memory_use", &json!({"name": "scratch"})).unwrap_err();
@@ -611,8 +611,8 @@ mod tests {
         assert!(missing.contains("main"));
 
         match prev {
-            Some(v) => unsafe { std::env::set_var("HIPPO2_HOME", v) },
-            None => unsafe { std::env::remove_var("HIPPO2_HOME") },
+            Some(v) => unsafe { std::env::set_var("ACTA_HOME", v) },
+            None => unsafe { std::env::remove_var("ACTA_HOME") },
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

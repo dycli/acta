@@ -1,5 +1,5 @@
 [package]
-name = "hippo2"
+name = "acta"
 version = "0.1.0"
 edition = "2024"
 description = "Memory daemon: keeps every harness conversation verbatim in SQLite FTS5 and serves read-only recall tools over MCP"

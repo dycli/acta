@@ -1,12 +1,12 @@
 //! Times are stored in UTC as "YYYY-MM-DDTHH:MM:SS", so they sort as text and
 //! rows from machines in other zones merge. They are shown, and grouped into
-//! days, in the local zone: HIPPO2_TZ if set (an IANA name), else the system's.
+//! days, in the local zone: ACTA_TZ if set (an IANA name), else the system's.
 
 use jiff::{Timestamp, ToSpan, civil::Date, tz::TimeZone};
 use std::sync::LazyLock;
 
 static ZONE: LazyLock<TimeZone> =
-    LazyLock::new(|| std::env::var("HIPPO2_TZ").ok().and_then(|n| TimeZone::get(&n).ok()).unwrap_or_else(TimeZone::system));
+    LazyLock::new(|| std::env::var("ACTA_TZ").ok().and_then(|n| TimeZone::get(&n).ok()).unwrap_or_else(TimeZone::system));
 
 fn stored(t: Timestamp) -> String {
     t.strftime("%Y-%m-%dT%H:%M:%S").to_string()

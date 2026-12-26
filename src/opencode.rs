@@ -51,7 +51,7 @@ fn is_settled(sig: &FileSig, wal: &Option<FileSig>) -> bool {
 
 impl OpenCode {
     pub fn default_root() -> PathBuf {
-        home_dir("HIPPO2_OPENCODE_DATA", ".local/share/opencode")
+        home_dir("ACTA_OPENCODE_DATA", ".local/share/opencode")
     }
 }
 

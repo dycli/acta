@@ -40,9 +40,9 @@ create table if not exists g(gram text, word text, primary key(gram, word)) with
 ";
 
 pub fn home() -> PathBuf {
-    std::env::var_os("HIPPO2_HOME")
+    std::env::var_os("ACTA_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(&std::env::var("HOME").unwrap_or_default()).join(".local/share/hippo2"))
+        .unwrap_or_else(|| Path::new(&std::env::var("HOME").unwrap_or_default()).join(".local/share/acta"))
 }
 
 pub fn memory_path(name: &str) -> PathBuf {

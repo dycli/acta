@@ -8,7 +8,7 @@
 //! Every message files to the memory its session is routed to: main until the
 //! session calls memory_use, or, for a Libri core session with a `memory` label
 //! or a session run in a folder the host routes to a memory
-//! (HIPPO2_DIRECTORY_MEMORIES), that memory from its first message. Changing a
+//! (ACTA_DIRECTORY_MEMORIES), that memory from its first message. Changing a
 //! session's `memory` label after its first item is ignored; `memory_use` is
 //! the way to switch.
 //! A route is an assignment event like memory_use's, so a later memory_use
@@ -92,7 +92,7 @@ pub enum Source {
 pub const DEFAULT_MEMORY: &str = "main";
 
 /// Folders whose sessions file to a memory of their own, from
-/// HIPPO2_DIRECTORY_MEMORIES: "FOLDER=MEMORY,...". A session in a folder below
+/// ACTA_DIRECTORY_MEMORIES: "FOLDER=MEMORY,...". A session in a folder below
 /// one listed goes there too; the deepest listed folder wins.
 pub fn directory_rules(spec: &str) -> Result<Vec<(PathBuf, String)>, String> {
     let mut out = Vec::new();
@@ -221,8 +221,8 @@ impl Ingest {
             .query_map([], |r| Ok((PathBuf::from(r.get::<_, String>(0)?), (r.get::<_, i64>(1)? as u64, r.get(2)?))))?
             .collect::<Result<_, _>>()?;
         let routes = load_routes(&state)?;
-        let rules = directory_rules(&std::env::var("HIPPO2_DIRECTORY_MEMORIES").unwrap_or_default())
-            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(format!("HIPPO2_DIRECTORY_MEMORIES: {e}").into()))?;
+        let rules = directory_rules(&std::env::var("ACTA_DIRECTORY_MEMORIES").unwrap_or_default())
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(format!("ACTA_DIRECTORY_MEMORIES: {e}").into()))?;
         let core = load_core(&state)?;
         let handles = core.values().filter_map(|s| s.handle.clone()).collect();
         let cursors = state
@@ -644,8 +644,8 @@ impl Ingest {
     }
 }
 
-/// What a tool call means to hippo2, by its name in any harness's log
-/// (memory_use, mcp__hippo2__memory_use, hippo2_memory_use, ...): the memory a
+/// What a tool call means to acta, by its name in any harness's log
+/// (memory_use, mcp__acta__memory_use, acta_memory_use, ...): the memory a
 /// memory_use call routes its session to, or the move a memory_move call asks
 /// for. Arguments may come as an object or as a JSON string.
 pub fn tool_effect(name: &str, args: &serde_json::Value) -> (Option<String>, Option<Move>) {
@@ -670,7 +670,7 @@ pub fn tool_effect(name: &str, args: &serde_json::Value) -> (Option<String>, Opt
     (None, None)
 }
 
-/// A tool call as a record: "name {arguments}", with what it means to hippo2.
+/// A tool call as a record: "name {arguments}", with what it means to acta.
 pub fn tool_record(message: Message, name: &str, args: &serde_json::Value) -> Record {
     let parsed;
     let obj = match args.as_str() {
@@ -760,7 +760,7 @@ pub fn text_of(v: &serde_json::Value, key: &str) -> String {
 }
 
 /// Ingest, rescans, the backfill and moves against a real store. One test,
-/// since the store's location is process-wide (HIPPO2_HOME).
+/// since the store's location is process-wide (ACTA_HOME).
 #[cfg(test)]
 mod store_tests {
     use super::*;
@@ -782,8 +782,8 @@ mod store_tests {
         let _ = std::fs::remove_dir_all(&dir);
         let log = dir.join("projects/p/s1.jsonl");
         std::fs::create_dir_all(log.parent().unwrap()).unwrap();
-        // SAFETY: the only test that reads HIPPO2_HOME.
-        unsafe { std::env::set_var("HIPPO2_HOME", dir.join("home")) };
+        // SAFETY: the only test that reads ACTA_HOME.
+        unsafe { std::env::set_var("ACTA_HOME", dir.join("home")) };
         let src = Source::Lines(Box::new(ClaudeCode { root: dir.join("projects") }));
         let mut ing = Ingest::open().unwrap();
 
@@ -1065,8 +1065,8 @@ mod store_tests {
             )
             .unwrap();
         drop(legacy_db);
-        // SAFETY: the only test that reads HIPPO2_HOME.
-        unsafe { std::env::set_var("HIPPO2_HOME", &legacy_home) };
+        // SAFETY: the only test that reads ACTA_HOME.
+        unsafe { std::env::set_var("ACTA_HOME", &legacy_home) };
         let mut migrated = Ingest::open().unwrap();
         assert_eq!(migrated.core["ses_old"].memory, None);
         migrated.core_session(

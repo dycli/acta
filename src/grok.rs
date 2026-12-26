@@ -19,7 +19,7 @@ pub struct Grok {
 
 impl Grok {
     pub fn default_root() -> PathBuf {
-        home_dir("HIPPO2_GROK_SESSIONS", ".grok/sessions")
+        home_dir("ACTA_GROK_SESSIONS", ".grok/sessions")
     }
 }
 

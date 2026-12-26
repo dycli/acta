@@ -13,7 +13,7 @@ pub struct Pi {
 
 impl Pi {
     pub fn default_root() -> PathBuf {
-        home_dir("HIPPO2_PI_SESSIONS", ".pi/agent/sessions")
+        home_dir("ACTA_PI_SESSIONS", ".pi/agent/sessions")
     }
 }
 

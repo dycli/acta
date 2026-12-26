@@ -25,7 +25,7 @@ pub struct Codex {
 
 impl Codex {
     pub fn default_root() -> PathBuf {
-        home_dir("HIPPO2_CODEX_HOME", ".codex")
+        home_dir("ACTA_CODEX_HOME", ".codex")
     }
 }
 

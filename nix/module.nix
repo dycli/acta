@@ -1,4 +1,4 @@
-# services.hippo2: runs `hippo2 serve`, which reads the harness logs of one
+# services.acta: runs `acta serve`, which reads the harness logs of one
 # account and files them into the memories under dataDir.
 #
 # Access. The service runs as the account whose logs it reads (`user`).
@@ -10,17 +10,17 @@
 #
 # The memories are owned by `user` and the group `group`: folder 0750, files
 # 0640. Accounts listed in `readers` join the group and so can run
-# `hippo2 mcp`, which opens the memories read-only (SQLite's WAL lets
+# `acta mcp`, which opens the memories read-only (SQLite's WAL lets
 # readers without write access read beside the running writer).
 #
-# One instance, or several. The top-level options (`services.hippo2.enable`,
-# `user`, `dataDir`, ...) describe the single instance `hippo2.service`, whose
-# `hippo2` is installed system-wide. `services.hippo2.instances.<name>` adds
-# further, fully separate instances: `hippo2-<name>.service`, with its own
+# One instance, or several. The top-level options (`services.acta.enable`,
+# `user`, `dataDir`, ...) describe the single instance `acta.service`, whose
+# `acta` is installed system-wide. `services.acta.instances.<name>` adds
+# further, fully separate instances: `acta-<name>.service`, with its own
 # account, group and dataDir. An instance's program is its `finalPackage`,
-# which sets HIPPO2_HOME to that instance's dataDir unconditionally (the
+# which sets ACTA_HOME to that instance's dataDir unconditionally (the
 # top-level one only by default), so a reader that runs it, such as another
-# user's `hippo2 mcp`, can never reach another instance's memories. It is not
+# user's `acta mcp`, can never reach another instance's memories. It is not
 # installed system-wide: name it by store path. An instance files no Libri
 # store (/etc/libri/libri.toml) unless its `libriConfig` names one.
 self:
@@ -31,11 +31,11 @@ self:
   ...
 }:
 let
-  cfg = config.services.hippo2;
+  cfg = config.services.acta;
 
-  # `hippo2` on the path finds the instance's memories, and shows times in its
+  # `acta` on the path finds the instance's memories, and shows times in its
   # zone, with no setting: so does a program that runs it by store path.
-  # `force` sets HIPPO2_HOME outright rather than as a default.
+  # `force` sets ACTA_HOME outright rather than as a default.
   wrap =
     {
       force,
@@ -47,10 +47,10 @@ let
       paths = [ inst.package ];
       nativeBuildInputs = [ pkgs.makeWrapper ];
       postBuild =
-        "wrapProgram $out/bin/hippo2 --${
+        "wrapProgram $out/bin/acta --${
           if force then "set" else "set-default"
-        } HIPPO2_HOME ${inst.dataDir}"
-        + lib.optionalString (inst.timeZone != null) " --set-default HIPPO2_TZ ${inst.timeZone}";
+        } ACTA_HOME ${inst.dataDir}"
+        + lib.optionalString (inst.timeZone != null) " --set-default ACTA_TZ ${inst.timeZone}";
       inherit (inst.package) meta;
     };
 
@@ -59,12 +59,12 @@ let
     package = lib.mkOption {
       type = lib.types.package;
       default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-      defaultText = lib.literalExpression "hippo2.packages.\${system}.default";
+      defaultText = lib.literalExpression "acta.packages.\${system}.default";
     };
     readers = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
-      description = "Accounts that run `hippo2 mcp` and so read the memories.";
+      description = "Accounts that run `acta mcp` and so read the memories.";
     };
     timeZone = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
@@ -88,18 +88,18 @@ let
     libriCoreSocket = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "The Libri core's client socket (HIPPO2_LIBRI_CORE_SOCKET); null for hippo2's default.";
+      description = "The Libri core's client socket (ACTA_LIBRI_CORE_SOCKET); null for acta's default.";
     };
     libriCoreTokenFile = lib.mkOption {
       # A string, not a path: a path literal would copy the secret into /nix/store.
       type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "The Libri core read credential (HIPPO2_LIBRI_CORE_TOKEN_FILE); null for libri-core.token in dataDir.";
+      description = "The Libri core read credential (ACTA_LIBRI_CORE_TOKEN_FILE); null for libri-core.token in dataDir.";
     };
     extraEnvironment = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
       default = { };
-      description = "More environment for the service. HIPPO2_HOME cannot be changed here: dataDir sets it.";
+      description = "More environment for the service. ACTA_HOME cannot be changed here: dataDir sets it.";
     };
     extraReadWritePaths = lib.mkOption {
       type = lib.types.listOf lib.types.str;
@@ -132,27 +132,27 @@ let
     { name, config, ... }:
     {
       options = commonOptions // {
-        enable = lib.mkEnableOption "this hippo2 instance";
+        enable = lib.mkEnableOption "this acta instance";
         user = lib.mkOption {
           type = lib.types.str;
           description = "The account whose harness logs are read; the service runs as it.";
         };
         group = lib.mkOption {
           type = lib.types.str;
-          default = "hippo2-${name}";
+          default = "acta-${name}";
           description = "The group that may read the memories.";
         };
         dataDir = lib.mkOption {
           type = lib.types.path;
-          default = "/var/lib/hippo2-${name}";
+          default = "/var/lib/acta-${name}";
           description = "Where the memories and the ingest state live.";
         };
         libriConfig = lib.mkOption {
           type = lib.types.nullOr lib.types.str;
           default = null;
           description = ''
-            Libri's settings file (HIPPO2_LIBRI_CONFIG), whose stores the `libri`
-            reader files. hippo2 otherwise reads /etc/libri/libri.toml, a store
+            Libri's settings file (ACTA_LIBRI_CONFIG), whose stores the `libri`
+            reader files. acta otherwise reads /etc/libri/libri.toml, a store
             this instance would share with every other: null turns the reader off.
           '';
         };
@@ -161,11 +161,11 @@ let
           readOnly = true;
           default = wrap {
             force = true;
-            name = "hippo2-${name}";
+            name = "acta-${name}";
             inst = config;
           };
-          defaultText = lib.literalExpression "package, wrapped so HIPPO2_HOME is dataDir";
-          description = "The program as this instance installs it: for a host that runs `hippo2 mcp` by store path.";
+          defaultText = lib.literalExpression "package, wrapped so ACTA_HOME is dataDir";
+          description = "The program as this instance installs it: for a host that runs `acta mcp` by store path.";
         };
       };
     };
@@ -186,7 +186,7 @@ let
       extraEnvironment
       extraReadWritePaths
       ;
-    description = "hippo2 memory daemon";
+    description = "acta memory daemon";
   };
 
   # A named instance reads no Libri store unless libriConfig names one: the
@@ -195,16 +195,16 @@ let
     name: inst:
     inst
     // {
-      description = "hippo2 memory daemon (${name})";
+      description = "acta memory daemon (${name})";
       disabledReaders = inst.disabledReaders ++ lib.optional (inst.libriConfig == null) "libri";
       extraEnvironment =
         inst.extraEnvironment
-        // lib.optionalAttrs (inst.libriConfig != null) { HIPPO2_LIBRI_CONFIG = inst.libriConfig; };
+        // lib.optionalAttrs (inst.libriConfig != null) { ACTA_LIBRI_CONFIG = inst.libriConfig; };
     };
 
   enabledInstances =
-    lib.optionalAttrs cfg.enable { hippo2 = legacy; }
-    // lib.mapAttrs' (name: inst: lib.nameValuePair "hippo2-${name}" (named name inst)) (
+    lib.optionalAttrs cfg.enable { acta = legacy; }
+    // lib.mapAttrs' (name: inst: lib.nameValuePair "acta-${name}" (named name inst)) (
       lib.filterAttrs (_: inst: inst.enable) cfg.instances
     );
 
@@ -215,21 +215,21 @@ let
     environment =
       inst.extraEnvironment
       // {
-        HIPPO2_HOME = inst.dataDir;
-        HIPPO2_OFF = lib.concatStringsSep "," inst.disabledReaders;
-        HIPPO2_DIRECTORY_MEMORIES = lib.concatStringsSep "," (
+        ACTA_HOME = inst.dataDir;
+        ACTA_OFF = lib.concatStringsSep "," inst.disabledReaders;
+        ACTA_DIRECTORY_MEMORIES = lib.concatStringsSep "," (
           lib.mapAttrsToList (dir: memory: "${dir}=${memory}") inst.directoryMemories
         );
       }
-      // lib.optionalAttrs (inst.timeZone != null) { HIPPO2_TZ = inst.timeZone; }
+      // lib.optionalAttrs (inst.timeZone != null) { ACTA_TZ = inst.timeZone; }
       // lib.optionalAttrs (inst.libriCoreSocket != null) {
-        HIPPO2_LIBRI_CORE_SOCKET = toString inst.libriCoreSocket;
+        ACTA_LIBRI_CORE_SOCKET = toString inst.libriCoreSocket;
       }
       // lib.optionalAttrs (inst.libriCoreTokenFile != null) {
-        HIPPO2_LIBRI_CORE_TOKEN_FILE = toString inst.libriCoreTokenFile;
+        ACTA_LIBRI_CORE_TOKEN_FILE = toString inst.libriCoreTokenFile;
       };
     serviceConfig = {
-      ExecStart = "${inst.package}/bin/hippo2 serve";
+      ExecStart = "${inst.package}/bin/acta serve";
       User = inst.user;
       Group = inst.group;
       UMask = "0027";
@@ -267,10 +267,10 @@ let
       inherit a b;
     }) (lib.filter (b: a < b) names)
   ) names;
-  # Every message starts "services.hippo2:", which the checks filter on.
+  # Every message starts "services.acta:", which the checks filter on.
   refuse = message: {
     assertion = false;
-    message = "services.hippo2: ${message}";
+    message = "services.acta: ${message}";
   };
   pairAssertions = lib.concatMap (
     { a, b }:
@@ -292,8 +292,8 @@ let
   instanceAssertions = lib.concatLists (
     lib.mapAttrsToList (
       name: inst:
-      lib.optional (inst.extraEnvironment ? HIPPO2_HOME) (
-        refuse "${name}: extraEnvironment cannot set HIPPO2_HOME; dataDir does."
+      lib.optional (inst.extraEnvironment ? ACTA_HOME) (
+        refuse "${name}: extraEnvironment cannot set ACTA_HOME; dataDir does."
       )
       ++
         lib.optional
@@ -311,22 +311,22 @@ let
   );
   nameAssertions = lib.mapAttrsToList (name: _: {
     assertion = builtins.match "[a-z0-9][a-z0-9_-]*" name != null;
-    message = "services.hippo2: instance name \"${name}\" must match [a-z0-9][a-z0-9_-]*.";
+    message = "services.acta: instance name \"${name}\" must match [a-z0-9][a-z0-9_-]*.";
   }) cfg.instances;
 in
 {
-  options.services.hippo2 = commonOptions // {
-    enable = lib.mkEnableOption "hippo2, the memory daemon";
+  options.services.acta = commonOptions // {
+    enable = lib.mkEnableOption "acta, the memory daemon";
     finalPackage = lib.mkOption {
       type = lib.types.package;
       readOnly = true;
       default = wrap {
         force = false;
-        name = "hippo2";
+        name = "acta";
         inst = legacy;
       };
       defaultText = lib.literalExpression "package, wrapped to find dataDir";
-      description = "The program as installed: for a host that runs `hippo2 mcp` by store path, such as Libri's memory.command.";
+      description = "The program as installed: for a host that runs `acta mcp` by store path, such as Libri's memory.command.";
     };
     user = lib.mkOption {
       type = lib.types.str;
@@ -334,19 +334,19 @@ in
     };
     group = lib.mkOption {
       type = lib.types.str;
-      default = "hippo2";
+      default = "acta";
       description = "The group that may read the memories.";
     };
     dataDir = lib.mkOption {
       type = lib.types.path;
-      default = "/var/lib/hippo2";
+      default = "/var/lib/acta";
       description = "Where the memories and the ingest state live.";
     };
     instances = lib.mkOption {
       type = lib.types.attrsOf (lib.types.submodule instanceModule);
       default = { };
       description = ''
-        Further instances beside the top-level one, each `hippo2-<name>.service`
+        Further instances beside the top-level one, each `acta-<name>.service`
         with its own account, group and dataDir.
       '';
     };
@@ -380,7 +380,7 @@ in
     }
     (lib.mkIf cfg.enable {
       environment.systemPackages = [ cfg.finalPackage ];
-      environment.variables = lib.mkIf (cfg.timeZone != null) { HIPPO2_TZ = cfg.timeZone; };
+      environment.variables = lib.mkIf (cfg.timeZone != null) { ACTA_TZ = cfg.timeZone; };
     })
   ];
 }

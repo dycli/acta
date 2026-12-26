@@ -2,7 +2,7 @@
 //! Libri's current design: nothing outside this file, the source list in
 //! main.rs and the filter in ingest.rs knows Libri's formats.
 //!
-//! Where: /etc/libri/libri.toml (HIPPO2_LIBRI_CONFIG) names Libri's `state`
+//! Where: /etc/libri/libri.toml (ACTA_LIBRI_CONFIG) names Libri's `state`
 //! folder and, under [hippo], the main store's `dir` (default state/hippo).
 //!
 //! The chats: Libri's memory service (the old hippo) keeps each chat as day
@@ -45,7 +45,7 @@ pub struct Libri {
 
 /// Libri's settings file.
 fn config() -> Option<String> {
-    let path = std::env::var_os("HIPPO2_LIBRI_CONFIG").map(PathBuf::from).unwrap_or_else(|| "/etc/libri/libri.toml".into());
+    let path = std::env::var_os("ACTA_LIBRI_CONFIG").map(PathBuf::from).unwrap_or_else(|| "/etc/libri/libri.toml".into());
     std::fs::read_to_string(path).ok()
 }
 

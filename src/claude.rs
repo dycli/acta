@@ -16,7 +16,7 @@ pub struct ClaudeCode {
 
 impl ClaudeCode {
     pub fn default_root() -> PathBuf {
-        std::env::var_os("HIPPO2_CLAUDE_PROJECTS")
+        std::env::var_os("ACTA_CLAUDE_PROJECTS")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude/projects"))
     }

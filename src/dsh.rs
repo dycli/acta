@@ -18,7 +18,7 @@ pub struct Dsh {
 
 impl Dsh {
     pub fn default_root() -> PathBuf {
-        home_dir("HIPPO2_DSH_SESSIONS", ".dsh/sessions")
+        home_dir("ACTA_DSH_SESSIONS", ".dsh/sessions")
     }
 }
 

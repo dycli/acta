@@ -1,11 +1,11 @@
-"""hippo2 as the Libri core's first add-on client (the flake's checks.core-log).
+"""acta as the Libri core's first add-on client (the flake's checks.core-log).
 
     python3 nix/check_core_log.py LIBRI HIPPO2 STAND_IN
 
-LIBRI is the core's `libri` program and HIPPO2 is hippo2's. Claude Code is
+LIBRI is the core's `libri` program and HIPPO2 is acta's. Claude Code is
 STAND_IN, the core's stand-in for it (nix/core_claude_stand_in.py in the
 Libri repository), which keeps its transcripts as the real one does, where
-hippo2's own Claude Code reader finds them. hippo2 holds a
+acta's own Claude Code reader finds them. acta holds a
 credential with the read scope alone, and follows the core's whole log with
 deltas=false. The check runs turns through the core on the `claude` harness
 and shows:
@@ -21,16 +21,16 @@ and shows:
   session is filed as `from`, naming the child;
 - a Claude Code session run outside the core is still filed from its
   transcript, so the reader of transcripts was running throughout;
-- hippo2 killed in the middle and started again, and the daemon stopped and
-  started again while hippo2 runs, leave no message out and file none twice;
-- hippo2 started with its cursor deleted, as by a stop between the
+- acta killed in the middle and started again, and the daemon stopped and
+  started again while acta runs, leave no message out and file none twice;
+- acta started with its cursor deleted, as by a stop between the
   memories' commit and the cursor's, reads the whole log again to the same
   cursor and files nothing twice;
 - the credential cannot start a session: the read scope reads only;
 - with the check's folder gone, no holder or driver is left running.
 
 Nothing here reads or starts anything outside the folder it makes: HOME,
-hippo2's home, the core's folders and Claude Code's are all in it.
+acta's home, the core's folders and Claude Code's are all in it.
 """
 
 import json
@@ -78,7 +78,7 @@ home = ROOT / "home"
 claude_config = ROOT / "claude"
 runtime = ROOT / "r"
 data = ROOT / "d"
-hippo_home = ROOT / "hippo2"
+hippo_home = ROOT / "acta"
 bin = ROOT / "bin"
 work = ROOT / "work"
 for folder in (home, claude_config, hippo_home, bin, work):
@@ -88,7 +88,7 @@ claude.write_text(f'#!/bin/sh\nexec {sys.executable} {STAND_IN} "$@"\n')
 claude.chmod(0o755)
 
 base = {
-    **{k: v for k, v in os.environ.items() if not k.startswith(("HIPPO2_", "LIBRI_", "CLAUDE_"))},
+    **{k: v for k, v in os.environ.items() if not k.startswith(("ACTA_", "LIBRI_", "CLAUDE_"))},
     "HOME": str(home),
     "PATH": f"{bin}:{os.environ['PATH']}",
     "CLAUDE_CONFIG_DIR": str(claude_config),
@@ -141,7 +141,7 @@ class Program:
 
 # Holders need no scope of the host's service manager here.
 daemon = Program("daemon", [LIBRI, "daemon", "--no-holder-scope"], core_env)
-hippo2 = Program("hippo2", [HIPPO2, "serve", "--interval", "0.2"], hippo_env)
+acta = Program("acta", [HIPPO2, "serve", "--interval", "0.2"], hippo_env)
 
 
 def stray(pid):
@@ -232,7 +232,7 @@ def by_hand(words):
 
 
 def filed():
-    """Every message hippo2 holds, from every memory: (uid, harness,
+    """Every message acta holds, from every memory: (uid, harness,
     session, kind, text)."""
     rows = []
     for db in sorted((hippo_home / "memories").glob("*.db")):
@@ -243,7 +243,7 @@ def filed():
 
 
 def expected():
-    """What the core's log says hippo2 should hold: each message item of a
+    """What the core's log says acta should hold: each message item of a
     session not ephemeral, as (uid, session, kind, text); and the sessions'
     records."""
     events = log_events()
@@ -272,7 +272,7 @@ def expected():
 
 
 def stored_cursor():
-    """The cursor hippo2 last stored for the core, or None."""
+    """The cursor acta last stored for the core, or None."""
     connection = sqlite3.connect(f"file:{hippo_home / 'state.db'}?mode=ro", uri=True)
     try:
         row = connection.execute("select cursor from core_cursors").fetchone()
@@ -283,7 +283,7 @@ def stored_cursor():
 
 
 def settled(want):
-    """Waits for hippo2 to hold `want` messages from the core, or for the
+    """Waits for acta to hold `want` messages from the core, or for the
     time to settle to pass."""
     deadline = time.monotonic() + SETTLE
     while time.monotonic() < deadline:
@@ -295,9 +295,9 @@ def settled(want):
 
 try:
     start_daemon()
-    granted = json.loads(libri("credential", "add", "hippo2", "--scope", "read"))
+    granted = json.loads(libri("credential", "add", "acta", "--scope", "read"))
     token_file.write_text(granted["token"] + "\n")
-    hippo2.start()
+    acta.start()
 
     # The read scope reads, and does nothing else.
     connection = UnixConnection(str(runtime / "client.sock"))
@@ -317,15 +317,15 @@ try:
     libri("wait", "forgotten")
     turn("kept", "Count from 1 to 5, one number per line.")
 
-    # hippo2 killed, as it may be in the middle of a pass, with turns run
+    # acta killed, as it may be in the middle of a pass, with turns run
     # while it is away.
-    hippo2.stop(signal.SIGKILL)
-    turn("kept", "Asked while hippo2 is away.")
-    turn("forgotten", "Asked while hippo2 is away, to forget.")
-    hippo2.start()
+    acta.stop(signal.SIGKILL)
+    turn("kept", "Asked while acta is away.")
+    turn("forgotten", "Asked while acta is away, to forget.")
+    acta.start()
     turn("kept", SHORT)
 
-    # The daemon stopped and started again while hippo2 reads on.
+    # The daemon stopped and started again while acta reads on.
     daemon.stop()
     start_daemon()
     turn("kept", "Asked after the daemon started again.")
@@ -351,47 +351,47 @@ try:
 
     messages, records = expected()
     settled({uid for uid, *_ in messages})
-    hippo2.stop()
+    acta.stop()
 
     # The cursor deleted, as a stop between the memories' commit and the
     # cursor's would leave it: the whole log is read again.
     last = stored_cursor()
-    ok(last is not None, "hippo2 stored no cursor for the core")
+    ok(last is not None, "acta stored no cursor for the core")
     connection = sqlite3.connect(hippo_home / "state.db")
     connection.execute("delete from core_cursors")
     connection.commit()
     connection.close()
-    hippo2.start()
+    acta.start()
     deadline = time.monotonic() + SETTLE
     while stored_cursor() != last and time.monotonic() < deadline:
         time.sleep(0.2)
-    ok(stored_cursor() == last, f"hippo2 read the log again to {stored_cursor()}, not {last}")
-    hippo2.stop()
+    ok(stored_cursor() == last, f"acta read the log again to {stored_cursor()}, not {last}")
+    acta.stop()
     rows = filed()
 
     kept = next(r for r in records.values() if r.get("name") == "kept")
     forgotten = next(r for r in records.values() if r.get("name") == "forgotten")
     ok(kept.get("handle") and forgotten.get("handle"), f"a core session has no handle: {kept}, {forgotten}")
-    # hippo2 names a message host:harness:session:id; the id is the item's.
+    # acta names a message host:harness:session:id; the id is the item's.
     from_core = [(row[0].split(":", 3)[3], *row[1:]) for row in rows if row[1] == "libri-core"]
     uids = [row[0] for row in from_core]
 
     missing = [m for m in messages if m[0] not in uids]
-    ok(not missing, f"hippo2 left out {len(missing)} of the core's {len(messages)} messages: {missing[:3]}")
-    ok(len(uids) == len(set(uids)), "hippo2 filed a message of the core's log twice")
+    ok(not missing, f"acta left out {len(missing)} of the core's {len(messages)} messages: {missing[:3]}")
+    ok(len(uids) == len(set(uids)), "acta filed a message of the core's log twice")
     extra = sorted(set(uids) - {m[0] for m in messages})
-    ok(not extra, f"hippo2 filed from the core what is not a message the check expects: {extra[:5]}")
+    ok(not extra, f"acta filed from the core what is not a message the check expects: {extra[:5]}")
     ok(
         all((row[0], row[2], row[3], row[4]) in messages for row in from_core),
-        "a message hippo2 filed from the core differs from the log's",
+        "a message acta filed from the core differs from the log's",
     )
     ok(
         not [row for row in rows if row[2] == kept["handle"]],
-        "hippo2 filed the Claude Code transcript of a session the core runs",
+        "acta filed the Claude Code transcript of a session the core runs",
     )
     ok(
         not [row for row in rows if row[2] in (forgotten["id"], forgotten["handle"])],
-        "hippo2 filed an ephemeral session",
+        "acta filed an ephemeral session",
     )
     # The session's words, under either name, as often as the log has them.
     said = Counter(text for _, session, _, text in messages if session == kept["id"])
@@ -418,7 +418,7 @@ try:
     transcripts = {p.stem for p in (claude_config / "projects").glob("*/*.jsonl")}
     ok(kept["handle"] in transcripts, "the core session left no Claude Code transcript to leave out")
     print(
-        f"hippo2 filed {len(from_core)} messages of {len(messages)} from the core's log, none twice, across a hippo2"
+        f"acta filed {len(from_core)} messages of {len(messages)} from the core's log, none twice, across a acta"
         f" kill, a daemon restart and a read from the log's start; none from the core session's transcript or the ephemeral session;"
         f" a child's {len(reports)} report and {len(from_child)} message under its parent, under their own kinds; and"
         f" {len(by_hand_rows)} from the session outside the core",
@@ -428,7 +428,7 @@ except SystemExit as stop:
     failures.append(str(stop))
     print(f"FAILED: {stop}", flush=True)
 finally:
-    hippo2.stop(signal.SIGKILL)
+    acta.stop(signal.SIGKILL)
     daemon.stop()
     if failures:
         print(logs(), file=sys.stderr)
@@ -446,5 +446,5 @@ finally:
             pass
 
 if failures:
-    sys.exit(f"hippo2: {len(failures)} failed")
-print("hippo2: all passed")
+    sys.exit(f"acta: {len(failures)} failed")
+print("acta: all passed")

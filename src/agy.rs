@@ -18,7 +18,7 @@ pub struct Agy {
 
 impl Agy {
     pub fn default_root() -> PathBuf {
-        home_dir("HIPPO2_AGY_BRAIN", ".gemini/antigravity-cli/brain")
+        home_dir("ACTA_AGY_BRAIN", ".gemini/antigravity-cli/brain")
     }
 }
 

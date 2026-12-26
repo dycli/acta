@@ -23,7 +23,7 @@ pub struct Vibe {
 
 impl Vibe {
     pub fn default_root() -> PathBuf {
-        home_dir("HIPPO2_VIBE_SESSIONS", ".vibe/logs/session/unified")
+        home_dir("ACTA_VIBE_SESSIONS", ".vibe/logs/session/unified")
     }
 }
 

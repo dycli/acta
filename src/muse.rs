@@ -25,7 +25,7 @@ pub struct Muse {
 
 impl Muse {
     pub fn default_root() -> PathBuf {
-        home_dir("HIPPO2_MUSE_SESSIONS", ".local/share/muse/sessions")
+        home_dir("ACTA_MUSE_SESSIONS", ".local/share/muse/sessions")
     }
 }
 

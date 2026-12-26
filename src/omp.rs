@@ -16,7 +16,7 @@ pub struct Omp {
 
 impl Omp {
     pub fn default_root() -> PathBuf {
-        home_dir("HIPPO2_OMP_SESSIONS", ".omp/agent/sessions")
+        home_dir("ACTA_OMP_SESSIONS", ".omp/agent/sessions")
     }
 }
 

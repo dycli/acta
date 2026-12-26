@@ -1297,7 +1297,7 @@ impl<'a> Memory<'a> {
     }
 
     /// Returns `(fts_query, fallback_on_empty)` for plain literal/identifier regexes
-    /// (e.g. `LoadCredential`, `frigate-mqtt-ws`, `OOMScoreAdjust`, `100.102.113.74`).
+    /// (e.g. `LoadCredential`, `frigate-mqtt-ws`, `OOMScoreAdjust`, `100.64.0.1`).
     /// For single unanchored tokens that might match mid-word substrings in tool
     /// output (outside `v`), sets `fallback_on_empty = true` so misses never drop results.
     fn grep_fts_prefilter(&self, pat: &str) -> R<Option<(String, bool)>> {
@@ -1357,7 +1357,7 @@ mod tests {
 
     #[test]
     fn conv_index_recent_named_months_and_fast_grep_work() {
-        let dir = std::env::temp_dir().join(format!("hippo2-search-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("acta-search-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("testmem.db");
