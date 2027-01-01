@@ -130,6 +130,10 @@ impl Pool {
     }
 }
 
+/// Default byte cap for MCP `recall` responses so normal queries stay inline
+/// inside harness tool-output limits (e.g. `agy`'s ~10 KB spill threshold).
+const MCP_RECALL_BUDGET: usize = 8_400;
+
 fn push_typed_filters(args: &mut Vec<String>, a: &Value) {
     for (field, flag) in [("on", "--on"), ("from", "--from"), ("to", "--to"), ("kind", "--kind")] {
         if let Some(v) = a[field].as_str().map(str::trim).filter(|s| !s.is_empty()) {
@@ -146,6 +150,48 @@ fn push_typed_filters(args: &mut Vec<String>, a: &Value) {
         Some("old") => args.push("--old".into()),
         _ => {}
     }
+}
+
+/// Splits `raw_q` on `//` and applies typed MCP filter params to **every**
+/// clause (unless that clause already specifies the same flag inline).
+fn recall_args(raw_q: &str, a: &Value) -> Vec<String> {
+    let mut clauses: Vec<Vec<String>> = vec![vec![]];
+    for tok in split_args(raw_q) {
+        if tok == "//" {
+            clauses.push(vec![]);
+        } else {
+            clauses.last_mut().unwrap().push(tok);
+        }
+    }
+    let mut out = Vec::new();
+    for (idx, mut clause) in clauses.into_iter().enumerate() {
+        if idx > 0 {
+            out.push("//".into());
+        }
+        for (field, flag) in [("on", "--on"), ("from", "--from"), ("to", "--to"), ("kind", "--kind")] {
+            if let Some(v) = a[field].as_str().map(str::trim).filter(|s| !s.is_empty())
+                && !clause.iter().any(|t| t == flag)
+            {
+                clause.push(flag.into());
+                clause.push(v.to_owned());
+            }
+        }
+        if let Some(n) = a["n"].as_u64()
+            && !clause.iter().any(|t| t == "--n")
+        {
+            clause.push("--n".into());
+            clause.push(n.to_string());
+        }
+        if !clause.iter().any(|t| t == "--new" || t == "--old") {
+            match a["order"].as_str() {
+                Some("new") => clause.push("--new".into()),
+                Some("old") => clause.push("--old".into()),
+                _ => {}
+            }
+        }
+        out.extend(clause);
+    }
+    out
 }
 
 pub fn call(memory: &mut String, name: &str, a: &Value) -> Result<String, String> {
@@ -190,14 +236,16 @@ pub fn call_with(pool: &mut Pool, memory: &mut String, name: &str, a: &Value) ->
 
     if name == "recall" {
         let raw_q = a["query"].as_str().unwrap_or("");
-        let mut qargs = split_args(raw_q);
-        push_typed_filters(&mut qargs, a);
+        let qargs = recall_args(raw_q, a);
         let (mut out, strong) = match pool.get(target)? {
-            Some(c) => Memory::new(c, spell).recall(qargs).map_err(|e| format!("recall could not do that ({e})"))?,
+            Some(c) => Memory::new(c, spell)
+                .recall_budgeted(qargs.clone(), Some(MCP_RECALL_BUDGET))
+                .map_err(|e| format!("recall could not do that ({e})"))?,
             None => (missing_memory_msg(target) + "\n", 0),
         };
         // If active memory had 0 strong matches and no explicit memory was requested,
-        // peek other existing memories in ~1-2ms and hint if another memory holds the answer!
+        // peek other existing memories strictly on the original query (no unquoted
+        // phrase fallback) so cross-memory hints stay high-signal.
         if strong == 0 && explicit_mem.is_none() && !raw_q.trim().is_empty() {
             let mut hints = Vec::new();
             for other in store::memories() {
@@ -205,7 +253,7 @@ pub fn call_with(pool: &mut Pool, memory: &mut String, name: &str, a: &Value) ->
                     continue;
                 }
                 if let Ok(Some(oc)) = pool.get(&other)
-                    && let Ok(n) = Memory::new(oc, false).quick_hits(raw_q)
+                    && let Ok(n) = Memory::new(oc, false).quick_hits(&qargs)
                     && n > 0
                 {
                     hints.push(format!("{n} strong matches in memory '{other}'"));
@@ -625,5 +673,23 @@ mod tests {
             &json!({"from": "2026-12-01", "to": "2026-12-21", "kind": "user", "order": "new", "n": 8}),
         );
         assert_eq!(args, vec!["hob", "ptz", "--from", "2026-12-01", "--to", "2026-12-21", "--kind", "user", "--n", "8", "--new"]);
+    }
+
+    #[test]
+    fn typed_filters_apply_to_every_multi_query_clause() {
+        let args = recall_args(
+            "street // alley --n 3 // neon street",
+            &json!({"from": "2026-12-25", "kind": "user", "n": 15}),
+        );
+        assert_eq!(
+            args,
+            vec![
+                "street", "--from", "2026-12-25", "--kind", "user", "--n", "15",
+                "//",
+                "alley", "--n", "3", "--from", "2026-12-25", "--kind", "user",
+                "//",
+                "neon", "street", "--from", "2026-12-25", "--kind", "user", "--n", "15",
+            ]
+        );
     }
 }

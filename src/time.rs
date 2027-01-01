@@ -90,6 +90,19 @@ pub fn hours_ago(hours: i64) -> String {
     stored(t)
 }
 
+/// Stored UTC timestamp for `secs` seconds ago.
+pub fn seconds_ago(secs: i64) -> String {
+    let now = Timestamp::now();
+    let t = now.checked_sub(secs.max(0).seconds()).unwrap_or(now);
+    stored(t)
+}
+
+/// Unix epoch seconds for a stored UTC timestamp ("YYYY-MM-DDTHH:MM:SS").
+pub fn epoch_secs(utc: &str) -> Option<i64> {
+    let naive: jiff::civil::DateTime = utc.get(..19)?.parse().ok()?;
+    Some(naive.to_zoned(TimeZone::UTC).ok()?.timestamp().as_second())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

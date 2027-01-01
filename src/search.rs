@@ -388,7 +388,7 @@ impl<'a> Memory<'a> {
         Ok((out, keep))
     }
 
-    fn terms(&self, words: &[String], notes: &mut Vec<String>) -> R<Vec<Term>> {
+    fn terms(&self, words: &[String], notes: &mut Vec<String>, allow_phrase_fallback: bool) -> R<Vec<Term>> {
         let mut out: Vec<Term> = vec![];
         let mut seen: HashSet<String> = HashSet::new();
         for w in words {
@@ -424,6 +424,10 @@ impl<'a> Memory<'a> {
                     seen.insert(key);
                     let t = Term::new(self.c, &piece, self.has_conv, self.has_moved)?;
                     if t.eff_df() == 0 && toks.len() > 1 && piece.contains(' ') {
+                        if !allow_phrase_fallback {
+                            out.push(t);
+                            continue;
+                        }
                         notes.push(format!("the exact phrase '{piece}' occurs nowhere; searched its words instead"));
                         for x in toks {
                             if !STOP.contains(x.as_str()) && seen.insert(x.clone()) {
@@ -709,12 +713,12 @@ impl<'a> Memory<'a> {
     }
 
     #[allow(clippy::type_complexity)]
-    fn query(&self, a: &mut Vec<String>, o: &mut String) -> R<(Vec<Term>, Vec<Span>, String, String, Option<Vec<String>>, i64)> {
+    fn query(&self, a: &mut Vec<String>, o: &mut String, allow_phrase_fallback: bool) -> R<(Vec<Term>, Vec<Span>, String, String, Option<Vec<String>>, i64)> {
         let (lo, hi) = self.span(a)?;
         let only = Self::kinds(a);
         let mut notes = vec![];
         let (days, words) = self.named_times(a)?;
-        let ts = self.terms(&words, &mut notes)?;
+        let ts = self.terms(&words, &mut notes, allow_phrase_fallback)?;
         for x in notes {
             writeln!(o, "({x})").unwrap();
         }
@@ -732,26 +736,96 @@ impl<'a> Memory<'a> {
     }
 
     /// Fast count of strong conversation hits (used for cross-memory hints).
-    pub fn quick_hits(&self, raw_query: &str) -> R<usize> {
-        let mut a = split_args(raw_query);
-        let mut sink = String::new();
-        let (ts, days, lo, hi, _, n_pass) = self.query(&mut a, &mut sink)?;
-        if ts.is_empty() {
-            return Ok(0);
+    /// Runs strictly on the original query (no unquoted phrase fallback) and
+    /// respects typed filters across `//` clauses.
+    pub fn quick_hits(&self, args: &[String]) -> R<usize> {
+        let mut parts: Vec<Vec<String>> = vec![vec![]];
+        for x in args {
+            if x == "//" {
+                parts.push(vec![]);
+            } else {
+                parts.last_mut().unwrap().push(x.clone());
+            }
         }
-        let conv_kinds: Vec<String> = CONVERSATION.iter().map(|s| s.to_string()).collect();
-        let conv = self.ranked(&ts, &days, (&lo, &hi), &conv_kinds, Scope::Conv, n_pass)?;
-        if conv.is_empty() {
-            return Ok(0);
+        let mut total = 0;
+        for mut a in parts {
+            let _ = take(&mut a, "--n");
+            flag(&mut a, "--new");
+            flag(&mut a, "--old");
+            flag(&mut a, "--all");
+            let mut sink = String::new();
+            let (ts, days, lo, hi, only, n_pass) = self.query(&mut a, &mut sink, false)?;
+            if ts.is_empty() || ts.iter().any(|t| t.toks.len() > 1 && t.df == 0) {
+                continue;
+            }
+            let conv_kinds: Vec<String> = only.unwrap_or_else(|| CONVERSATION.iter().map(|s| s.to_string()).collect());
+            let conv = self.ranked(&ts, &days, (&lo, &hi), &conv_kinds, Scope::Conv, n_pass)?;
+            if conv.is_empty() {
+                continue;
+            }
+            let mut by_df: Vec<usize> = (0..ts.len()).collect();
+            by_df.sort_by_key(|&k| if ts[k].df > 0 { ts[k].df } else { i64::MAX });
+            let rare: HashSet<usize> = by_df.into_iter().take(2).collect();
+            let top = conv.iter().map(|h| h.s).fold(0.0, f64::max);
+            total += conv.iter().filter(|h| rare.is_subset(&h.cover) || h.s >= 0.8 * top).count();
         }
-        let mut by_df: Vec<usize> = (0..ts.len()).collect();
-        by_df.sort_by_key(|&k| if ts[k].df > 0 { ts[k].df } else { i64::MAX });
-        let rare: HashSet<usize> = by_df.into_iter().take(2).collect();
-        let top = conv.iter().map(|h| h.s).fold(0.0, f64::max);
-        Ok(conv.iter().filter(|h| rare.is_subset(&h.cover) || h.s >= 0.8 * top).count())
+        Ok(total)
+    }
+
+    /// Detects `acta` / `hippo2` memory-tool calls and their echoed outputs so
+    /// `FROM TOOL CALLS AND THEIR OUTPUT` never recycles prior `recall` results.
+    fn is_memory_tool_echo(kind: &str, text: &str) -> bool {
+        let t = text.trim_start();
+        if kind == "tool" {
+            let low = t.get(..96).unwrap_or(t).to_lowercase();
+            return low.starts_with("acta")
+                || low.starts_with("mcp__acta__")
+                || low.starts_with("hippo2")
+                || low.starts_with("mcp__hippo2__")
+                || low.contains("acta recall")
+                || low.contains("acta recent")
+                || low.contains("acta grep");
+        }
+        if kind == "result" {
+            return t.contains("(a [part] or a one-line match is not the whole message")
+                || (t.contains("BEST MATCHES:\n") && t.contains("search terms ("))
+                || t.starts_with("Recent sessions (last ");
+        }
+        false
+    }
+
+    /// Removes cross-harness duplicate turns (e.g. `omp` + `agy` mirroring the
+    /// same `user`/`talk` turn within 120s) while keeping the higher-ranked copy.
+    fn dedup_twins(&self, hits: Vec<Hit>, max_check: usize) -> R<Vec<Hit>> {
+        let mut out: Vec<Hit> = Vec::with_capacity(hits.len());
+        let mut seen: Vec<(String, i64, String)> = Vec::new();
+        for h in hits {
+            if out.len() >= max_check {
+                out.push(h);
+                continue;
+            }
+            let Ok(text) = self.text(h.mid) else {
+                out.push(h);
+                continue;
+            };
+            let fp: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect();
+            let ts = crate::time::epoch_secs(&h.date).unwrap_or(0);
+            let dup = seen
+                .iter()
+                .any(|(k, t0, fp0)| k == &h.kind && (ts - *t0).abs() <= 120 && fp0 == &fp);
+            if !dup {
+                seen.push((h.kind.clone(), ts, fp));
+                out.push(h);
+            }
+        }
+        Ok(out)
     }
 
     pub fn recall(&self, args: Vec<String>) -> R<(String, usize)> {
+        self.recall_budgeted(args, None)
+    }
+
+    pub fn recall_budgeted(&self, args: Vec<String>, max_bytes: Option<usize>) -> R<(String, usize)> {
         let mut o = String::new();
         let mut parts: Vec<Vec<String>> = vec![vec![]];
         for x in args {
@@ -761,29 +835,40 @@ impl<'a> Memory<'a> {
                 parts.last_mut().unwrap().push(x);
             }
         }
-        let several = parts.len() > 1;
+        let n_parts = parts.len().max(1);
+        let several = n_parts > 1;
+        let footer = "(a [part] or a one-line match is not the whole message. Open what you rely on before answering: open IDS)\n";
+        let clause_budget = max_bytes.map(|b| b.saturating_sub(footer.len() + 180) / n_parts);
         let mut strong_total = 0;
         for (k, part) in parts.into_iter().enumerate() {
             if several {
                 writeln!(o, "=== search {}: {}", k + 1, part.join(" ")).unwrap();
             }
-            strong_total += self.search(part, &mut o)?;
+            strong_total += self.search(part, &mut o, clause_budget, several)?;
         }
-        o.push_str("(a [part] or a one-line match is not the whole message. Open what you rely on before answering: open IDS)\n");
+        o.push_str(footer);
         Ok((o, strong_total))
     }
 
-    fn search(&self, mut a: Vec<String>, o: &mut String) -> R<usize> {
+    fn search(&self, mut a: Vec<String>, o: &mut String, budget: Option<usize>, several: bool) -> R<usize> {
+        let start_len = o.len();
         let n: usize = take(&mut a, "--n").and_then(|x| x.parse().ok()).unwrap_or(5);
         let order = if flag(&mut a, "--new") { "new" } else if flag(&mut a, "--old") { "old" } else { "best" };
         flag(&mut a, "--all");
-        let (ts, days, lo, hi, only, n_pass) = self.query(&mut a, o)?;
+        let (ts, days, lo, hi, only, n_pass) = self.query(&mut a, o, true)?;
         if ts.is_empty() {
             o.push_str("recall needs words: recall WORDS\n");
             return Ok(0);
         }
         let conv_kinds: Vec<String> = only.clone().unwrap_or_else(|| CONVERSATION.iter().map(|s| s.to_string()).collect());
-        let conv = self.ranked(&ts, &days, (&lo, &hi), &conv_kinds, Scope::Conv, n_pass)?;
+        let mut conv = self.ranked(&ts, &days, (&lo, &hi), &conv_kinds, Scope::Conv, n_pass)?;
+        // Filter out active in-flight user prompts (last 30s) on normal `best`
+        // lookups so `recall` never self-matches the prompt currently being answered.
+        if order == "best" {
+            let inflight = crate::time::seconds_ago(30);
+            conv.retain(|h| !(h.kind == "user" && h.date >= inflight));
+        }
+        conv = self.dedup_twins(conv, n + 20)?;
 
         let mut by_df: Vec<usize> = (0..ts.len()).collect();
         by_df.sort_by_key(|&k| if ts[k].eff_df() > 0 { ts[k].eff_df() } else { i64::MAX });
@@ -792,11 +877,14 @@ impl<'a> Memory<'a> {
         let strong: Vec<&Hit> = conv.iter().filter(|h| rare.is_subset(&h.cover) || h.s >= 0.8 * top).collect();
 
         let all: Vec<String> = CONVERSATION.iter().map(|s| s.to_string()).collect();
-        let tool = if only.is_some() {
+        let mut tool = if only.is_some() {
             vec![]
         } else {
             self.ranked(&ts, &days, (&lo, &hi), &all, Scope::Tool { broad: conv.is_empty() || top < 0.35 }, n_pass)?
         };
+        if !tool.is_empty() {
+            tool.retain(|h| self.text(h.mid).map_or(true, |t| !Self::is_memory_tool_echo(&h.kind, &t)));
+        }
         if conv.is_empty() && tool.is_empty() {
             let raws: Vec<&str> = ts.iter().map(|t| t.raw.as_str()).collect();
             let range = if !lo.is_empty() || hi != "~" { format!(" between {} and {}", when(&lo), when(hi.trim_end_matches('~'))) } else { String::new() };
@@ -824,7 +912,18 @@ impl<'a> Memory<'a> {
                 s.reverse();
             }
             for (idx, h) in s.iter().take(n + 3).enumerate() {
-                writeln!(o, "{}", self.show(h, if idx < 2 { 1200 } else { 700 }, idx < 2)?).unwrap();
+                let room = if budget.is_some() {
+                    if idx < 2 { if several { 600 } else { 900 } } else { if several { 320 } else { 480 } }
+                } else if idx < 2 {
+                    1200
+                } else {
+                    700
+                };
+                let chunk = self.show(h, room, idx < 2)?;
+                if idx > 0 && budget.is_some_and(|b| o.len() - start_len + chunk.len() + 1 > b) {
+                    break;
+                }
+                writeln!(o, "{chunk}").unwrap();
             }
             return Ok(strong.len());
         }
@@ -857,33 +956,71 @@ impl<'a> Memory<'a> {
             }
         }
 
+        let fits = |o: &String, extra: usize| budget.is_none_or(|b| o.len() - start_len + extra <= b);
+
         if !best.is_empty() {
             o.push_str("BEST MATCHES:\n");
         }
         for (idx, h) in best.iter().enumerate() {
-            let room = if idx < 2 { 1400 } else { 800 };
-            writeln!(o, "{}", self.show(h, room, idx < 2)?).unwrap();
+            let room = if budget.is_some() {
+                if idx < 2 { if several { 600 } else { 900 } } else { if several { 320 } else { 500 } }
+            } else if idx < 2 {
+                1400
+            } else {
+                800
+            };
+            let chunk = self.show(h, room, idx < 2)?;
+            if idx >= 2 && !fits(o, chunk.len() + 1) {
+                break;
+            }
+            writeln!(o, "{chunk}").unwrap();
         }
         let best_ids: HashSet<i64> = best.iter().map(|h| h.mid).collect();
         let mut late: Vec<&Hit> = strong.iter().copied().filter(|h| !best_ids.contains(&h.mid)).collect();
         late.sort_by(|a, b| (&b.date, b.mid).cmp(&(&a.date, a.mid)));
-        late.truncate(3);
-        if !late.is_empty() {
-            o.push_str("LATEST MATCHES (newest first; a later message overrides an earlier one):\n");
+        late.truncate(if budget.is_some() { 2 } else { 3 });
+        if !late.is_empty() && fits(o, 220) {
+            let mut late_buf = String::from("LATEST MATCHES (newest first; a later message overrides an earlier one):\n");
+            let mut added = 0;
             for (idx, h) in late.iter().enumerate() {
-                writeln!(o, "{}", self.show(h, if idx == 0 { 900 } else { 500 }, idx == 0)?).unwrap();
+                let room = if budget.is_some() {
+                    if idx == 0 { if several { 420 } else { 600 } } else { 320 }
+                } else if idx == 0 {
+                    900
+                } else {
+                    500
+                };
+                let chunk = self.show(h, room, idx == 0)?;
+                if !fits(o, late_buf.len() + chunk.len() + 1) {
+                    break;
+                }
+                writeln!(late_buf, "{chunk}").unwrap();
+                added += 1;
+            }
+            if added > 0 {
+                o.push_str(&late_buf);
             }
         }
         let late_ids: HashSet<i64> = late.iter().map(|h| h.mid).collect();
-        let more: Vec<&Hit> = conv.iter().filter(|h| !best_ids.contains(&h.mid) && !late_ids.contains(&h.mid)).take(11).collect();
-        if !more.is_empty() {
-            o.push_str("MORE MATCHES (one line each):\n");
+        let more_cap = if budget.is_some() { 6 } else { 11 };
+        let more: Vec<&Hit> = conv.iter().filter(|h| !best_ids.contains(&h.mid) && !late_ids.contains(&h.mid)).take(more_cap).collect();
+        if !more.is_empty() && fits(o, 180) {
+            let mut more_buf = String::from("MORE MATCHES (one line each):\n");
+            let mut added = 0;
             for h in &more {
-                writeln!(o, "{} {} {} | {}", h.mid, h.kind, when(&h.date), self.stretch(h, 200)?).unwrap();
+                let line = format!("{} {} {} | {}\n", h.mid, h.kind, when(&h.date), self.stretch(h, if budget.is_some() { 150 } else { 200 })?);
+                if !fits(o, more_buf.len() + line.len()) {
+                    break;
+                }
+                more_buf.push_str(&line);
+                added += 1;
+            }
+            if added > 0 {
+                o.push_str(&more_buf);
             }
         }
         let shown: HashSet<i64> = best.iter().chain(&late).chain(&more).map(|h| h.mid).collect();
-        if only.is_none() {
+        if only.is_none() && fits(o, 220) {
             // The user's own short messages lose to long replies on any ranking, and are often what is asked for.
             let mut rare_u: Vec<&Term> = ts.iter().filter(|t| t.df > 0).collect();
             rare_u.sort_by_key(|t| t.df);
@@ -913,22 +1050,47 @@ impl<'a> Memory<'a> {
                         Row { mid: r.get(1)?, start: r.get(2)?, len: r.get(3)?, kind: r.get(4)?, date: r.get(5)?, session: r.get(6)? },
                     );
                 }
-                let mut own: Vec<Hit> = self.score(&rows, &ts, n_pass)?.into_values().filter(|h| !shown.contains(&h.mid)).collect();
+                let inflight = crate::time::seconds_ago(30);
+                let mut own: Vec<Hit> = self
+                    .score(&rows, &ts, n_pass)?
+                    .into_values()
+                    .filter(|h| !shown.contains(&h.mid) && h.date < inflight)
+                    .collect();
                 own.sort_by(|a, b| b.s.total_cmp(&a.s).then(b.mid.cmp(&a.mid)));
+                own = self.dedup_twins(own, 6)?;
                 if !own.is_empty() {
-                    o.push_str("THE USER'S OWN MESSAGES (one line each):\n");
+                    let mut own_buf = String::from("THE USER'S OWN MESSAGES (one line each):\n");
+                    let mut added = 0;
                     for h in own.iter().take(3) {
-                        writeln!(o, "{} {} {} | {}", h.mid, h.kind, when(&h.date), self.stretch(h, 260)?).unwrap();
+                        let line = format!("{} {} {} | {}\n", h.mid, h.kind, when(&h.date), self.stretch(h, if budget.is_some() { 180 } else { 260 })?);
+                        if !fits(o, own_buf.len() + line.len()) {
+                            break;
+                        }
+                        own_buf.push_str(&line);
+                        added += 1;
+                    }
+                    if added > 0 {
+                        o.push_str(&own_buf);
                     }
                 }
             }
         }
         if let Some(t0) = tool.first()
             && (best.is_empty() || t0.s >= 0.75 * top)
+            && fits(o, 220)
         {
-            o.push_str("FROM TOOL CALLS AND THEIR OUTPUT:\n");
+            let mut tool_buf = String::from("FROM TOOL CALLS AND THEIR OUTPUT:\n");
+            let mut added = 0;
             for h in tool.iter().take(if best.is_empty() { 5 } else { 2 }) {
-                writeln!(o, "{}", self.show(h, 500, false)?).unwrap();
+                let chunk = self.show(h, if budget.is_some() { 340 } else { 500 }, false)?;
+                if !fits(o, tool_buf.len() + chunk.len() + 1) {
+                    break;
+                }
+                writeln!(tool_buf, "{chunk}").unwrap();
+                added += 1;
+            }
+            if added > 0 {
+                o.push_str(&tool_buf);
             }
         }
         Ok(strong.len())
@@ -936,7 +1098,7 @@ impl<'a> Memory<'a> {
 
     pub fn timeline(&self, mut a: Vec<String>) -> R<String> {
         let mut o = String::new();
-        let (ts, days, lo, hi, only, n_pass) = self.query(&mut a, &mut o)?;
+        let (ts, days, lo, hi, only, n_pass) = self.query(&mut a, &mut o, true)?;
         if ts.is_empty() {
             return Ok(o + "timeline needs words: timeline WORDS\n");
         }
@@ -1420,6 +1582,61 @@ mod tests {
         assert!(out3.contains("self-healing tail backfill"), "{out3}");
 
         drop(ro2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dedup_twins_tool_echo_budget_and_exact_quick_hits() {
+        let dir = std::env::temp_dir().join(format!("acta-search-fixes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("testmem.db");
+
+        let mut w = Writer::open_path(&db).unwrap();
+        let add = |w: &mut Writer, uid: &str, harness: &'static str, sess: &str, kind: &'static str, date: &str, text: &str| {
+            w.add("box", &Message { uid: uid.into(), harness, session: sess.into(), kind, date: date.into(), text: text.into() }).unwrap();
+        };
+        // Twin omp + agy turn within 3s: should dedup to 1 hit.
+        add(&mut w, "t1", "omp", "s_omp", "talk", "2026-12-28T10:00:00", "Switched neon street shader to crisp albedo.");
+        add(&mut w, "t2", "agy", "s_agy", "talk", "2026-12-28T10:00:02", "Switched neon street shader to crisp albedo.");
+        // Prior acta tool call and recall output echo: must be filtered out of tool results.
+        add(&mut w, "e1", "agy", "s_agy", "tool", "2026-12-28T10:05:00", r#"acta.recall {"query":"neon street"}"#);
+        add(
+            &mut w,
+            "e2",
+            "agy",
+            "s_agy",
+            "result",
+            "2026-12-28T10:05:01",
+            "1 search terms (street: 2 passages).\nBEST MATCHES:\n1 talk | neon street\n(a [part] or a one-line match is not the whole message. Open what you rely on before answering: open IDS)\n",
+        );
+        // Many long messages to verify byte budget enforcement.
+        for k in 0..10 {
+            let body = format!("neon street budget test entry {k} {}", "lorem ipsum dolor sit amet ".repeat(60));
+            add(&mut w, &format!("b{k}"), "agy", &format!("sb{k}"), "talk", &format!("2026-12-20T10:{k:02}:00"), &body);
+        }
+        w.commit().unwrap();
+        drop(w);
+
+        let ro = Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let mem = Memory::new(&ro, false);
+
+        // Twin dedup: exact sentence appears once in BEST MATCHES, not twice.
+        let (out, _) = mem.recall_budgeted(split_args("crisp albedo"), Some(8_400)).unwrap();
+        assert_eq!(out.matches("Switched neon street shader to crisp albedo.").count(), 1, "{out}");
+        assert!(!out.contains("FROM TOOL CALLS AND THEIR OUTPUT"), "{out}");
+
+        // Exact-phrase quick_hits must NOT fall back to unquoted "street".
+        assert_eq!(mem.quick_hits(&split_args("\"like this street\"")).unwrap(), 0);
+        assert!(mem.quick_hits(&split_args("\"neon street\"")).unwrap() >= 1);
+
+        // Budget enforcement keeps multi-query output well under 8.5 KB.
+        let (budgeted, _) = mem
+            .recall_budgeted(split_args("neon street // budget test // lorem ipsum"), Some(8_400))
+            .unwrap();
+        assert!(budgeted.len() <= 8_500, "budgeted output was {} bytes", budgeted.len());
+
+        drop(ro);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
