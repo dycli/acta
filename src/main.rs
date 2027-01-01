@@ -30,6 +30,7 @@ acta ingest                         one ingest pass, then exit
 acta backfill DIR                   import the harness history only the old hippo store DIR still holds (once)
 acta mcp                            MCP server on stdio
 acta memories                       list memories
+acta merge SRC DST                  copy all messages from memory SRC into DST (preserving sessions/uids)
 acta reindex                        ensure conversation FTS5 indexes exist on all memories
 acta [--memory NAME] recall WORDS | recent [HOURS] | open ID... | around ID [K] | timeline WORDS | day DATE | grep REGEX
                                     the MCP tools from the command line (memory defaults to main)
@@ -95,6 +96,10 @@ fn main() {
             store::memories().iter().for_each(|m| println!("{m}"));
             Ok(())
         }
+        "merge" => match (a.first(), a.get(1)) {
+            (Some(src), Some(dst)) => merge_memory(src, dst),
+            _ => Err("merge needs SRC and DST memory names: acta merge researcher main".into()),
+        },
         "reindex" => reindex_all(),
         "recall" | "recent" | "open" | "around" | "timeline" | "day" | "grep" => {
             let args = tool_args(&cmd, &a);
@@ -154,6 +159,52 @@ fn backfill(dir: &std::path::Path) -> Result<(), String> {
         r.off_record,
         t.elapsed().as_secs_f64()
     );
+    Ok(())
+}
+
+fn merge_memory(src: &str, dst: &str) -> Result<(), String> {
+    if !store::valid_name(src) || !store::valid_name(dst) {
+        return Err(format!("invalid memory name: '{src}' -> '{dst}'"));
+    }
+    if src == dst {
+        return Err("source and destination memories must differ".into());
+    }
+    let Some(ro) = store::open_read(src).map_err(|e| format!("open {src}: {e}"))? else {
+        return Err(format!("memory '{src}' does not exist"));
+    };
+    let mut w = store::Writer::open(dst).map_err(|e| format!("open {dst}: {e}"))?;
+    let mut st = ro
+        .prepare("select i, uid, host, harness, session, kind, date, text from m order by i")
+        .map_err(|e| e.to_string())?;
+    let mut rows = st.query([]).map_err(|e| e.to_string())?;
+    let mut batch: Vec<(i64, store::Stored)> = Vec::with_capacity(2000);
+    let mut total = 0usize;
+    let t0 = Instant::now();
+    while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+        let i: i64 = r.get(0).map_err(|e| e.to_string())?;
+        let s = store::Stored {
+            uid: r.get(1).map_err(|e| e.to_string())?,
+            host: r.get(2).map_err(|e| e.to_string())?,
+            harness: r.get(3).map_err(|e| e.to_string())?,
+            session: r.get(4).map_err(|e| e.to_string())?,
+            kind: r.get(5).map_err(|e| e.to_string())?,
+            date: r.get(6).map_err(|e| e.to_string())?,
+            text: r.get(7).map_err(|e| e.to_string())?,
+        };
+        batch.push((i, s));
+        if batch.len() >= 2000 {
+            w.take_in(&batch).map_err(|e| format!("merge {src}->{dst}: {e}"))?;
+            w.commit().map_err(|e| format!("commit {dst}: {e}"))?;
+            total += batch.len();
+            batch.clear();
+        }
+    }
+    if !batch.is_empty() {
+        w.take_in(&batch).map_err(|e| format!("merge {src}->{dst}: {e}"))?;
+        w.commit().map_err(|e| format!("commit {dst}: {e}"))?;
+        total += batch.len();
+    }
+    eprintln!("merged {total} messages from '{src}' into '{dst}' in {:.1}s", t0.elapsed().as_secs_f64());
     Ok(())
 }
 
