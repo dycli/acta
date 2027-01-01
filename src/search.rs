@@ -206,6 +206,57 @@ struct Hit {
     cover: HashSet<usize>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Human,
+    Cron,
+    Worker,
+}
+
+/// Resolves a `d2` profile name (from `D2_SESSION` / `ACTA_PROFILE` / explicit
+/// `profile` param) to the native session IDs recorded in
+/// `~/.local/state/d2/sessions/<profile>.json` so `recall` can softly boost
+/// same-profile history inside one unified `main.db`.
+pub fn profile_sessions(profile: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let profile = profile.trim();
+    if profile.is_empty() || profile.contains(['/', '\\']) || profile.contains("..") {
+        return out;
+    }
+    let root = std::env::var_os("D2_STATE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
+            home.join(".local/state/d2")
+        });
+    let path = root.join("sessions").join(format!("{profile}.json"));
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return out;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return out;
+    };
+    if let Some(map) = v["resume_ids"].as_object() {
+        for val in map.values().filter_map(|x| x.as_str()) {
+            let s = val.trim();
+            if s.is_empty() {
+                continue;
+            }
+            out.insert(s.to_owned());
+            // `omp` stores full `.jsonl` paths in `resume_ids`; `acta` indexes
+            // the stem after `<timestamp>_` as the session id.
+            if let Some(stem) = std::path::Path::new(s).file_stem().and_then(|x| x.to_str()) {
+                out.insert(stem.to_owned());
+                if let Some((_, id)) = stem.split_once('_') {
+                    out.insert(id.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
 #[derive(Clone, Copy)]
 enum Scope {
     Conv,
@@ -821,11 +872,69 @@ impl<'a> Memory<'a> {
         Ok(out)
     }
 
+    /// Classifies a session as `Worker` (swarm/subagent brief) or `Human` from
+    /// its opening user turn (cached per session for the duration of a query).
+    fn session_origin(&self, session: &str, cache: &mut HashMap<String, Origin>) -> Origin {
+        if let Some(&o) = cache.get(session) {
+            return o;
+        }
+        let sql = format!(
+            "select substr(text, 1, 280) from {} where session=? and kind='user' order by i asc limit 1",
+            self.msg_table()
+        );
+        let first: String = self
+            .c
+            .prepare_cached(&sql)
+            .and_then(|mut st| st.query_row([session], |r| r.get(0)).optional())
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let trimmed = first.trim_start();
+        let origin = if trimmed.starts_with("# Mission:")
+            || trimmed.starts_with("# Opus Master Brief:")
+            || trimmed.starts_with("[Swarm")
+            || trimmed.contains("isolated git worktree on branch")
+        {
+            Origin::Worker
+        } else {
+            Origin::Human
+        };
+        cache.insert(session.to_owned(), origin);
+        origin
+    }
+
+    /// Classifies an individual hit as `Cron`, `Worker`, or `Human` so routine
+    /// scheduled-job and swarm-worker traffic can be softly down-ranked without
+    /// hiding it when specifically queried.
+    fn hit_origin(&self, h: &Hit, cache: &mut HashMap<String, Origin>) -> Origin {
+        if h.kind == "user" {
+            if self.text(h.mid).is_ok_and(|t| t.trim_start().starts_with("[Scheduled Job:")) {
+                return Origin::Cron;
+            }
+        } else if h.kind == "talk"
+            && let Ok(Some((_, k, x))) = self.prev_conversation(h.mid)
+            && k == "user"
+            && x.trim_start().starts_with("[Scheduled Job:")
+        {
+            return Origin::Cron;
+        }
+        self.session_origin(&h.session, cache)
+    }
+
     pub fn recall(&self, args: Vec<String>) -> R<(String, usize)> {
-        self.recall_budgeted(args, None)
+        self.recall_with_opts(args, None, None)
     }
 
     pub fn recall_budgeted(&self, args: Vec<String>, max_bytes: Option<usize>) -> R<(String, usize)> {
+        self.recall_with_opts(args, max_bytes, None)
+    }
+
+    pub fn recall_with_opts(
+        &self,
+        args: Vec<String>,
+        max_bytes: Option<usize>,
+        boost_sessions: Option<&HashSet<String>>,
+    ) -> R<(String, usize)> {
         let mut o = String::new();
         let mut parts: Vec<Vec<String>> = vec![vec![]];
         for x in args {
@@ -844,17 +953,24 @@ impl<'a> Memory<'a> {
             if several {
                 writeln!(o, "=== search {}: {}", k + 1, part.join(" ")).unwrap();
             }
-            strong_total += self.search(part, &mut o, clause_budget, several)?;
+            strong_total += self.search(part, &mut o, clause_budget, several, boost_sessions)?;
         }
         o.push_str(footer);
         Ok((o, strong_total))
     }
 
-    fn search(&self, mut a: Vec<String>, o: &mut String, budget: Option<usize>, several: bool) -> R<usize> {
+    fn search(
+        &self,
+        mut a: Vec<String>,
+        o: &mut String,
+        budget: Option<usize>,
+        several: bool,
+        boost_sessions: Option<&HashSet<String>>,
+    ) -> R<usize> {
         let start_len = o.len();
         let n: usize = take(&mut a, "--n").and_then(|x| x.parse().ok()).unwrap_or(5);
         let order = if flag(&mut a, "--new") { "new" } else if flag(&mut a, "--old") { "old" } else { "best" };
-        flag(&mut a, "--all");
+        let include_all = flag(&mut a, "--all");
         let (ts, days, lo, hi, only, n_pass) = self.query(&mut a, o, true)?;
         if ts.is_empty() {
             o.push_str("recall needs words: recall WORDS\n");
@@ -867,6 +983,24 @@ impl<'a> Memory<'a> {
         if order == "best" {
             let inflight = crate::time::seconds_ago(30);
             conv.retain(|h| !(h.kind == "user" && h.date >= inflight));
+        }
+        // Softly declutter cron/swarm-worker turns (unless `--all`) and softly
+        // boost the caller's active `d2` profile sessions inside one unified DB.
+        if order == "best" && (!include_all || boost_sessions.is_some_and(|s| !s.is_empty())) {
+            let mut origin_cache: HashMap<String, Origin> = HashMap::new();
+            for h in &mut conv {
+                if !include_all {
+                    match self.hit_origin(h, &mut origin_cache) {
+                        Origin::Cron => h.f *= 0.45,
+                        Origin::Worker => h.f *= 0.60,
+                        Origin::Human => {}
+                    }
+                }
+                if boost_sessions.is_some_and(|s| s.contains(&h.session)) {
+                    h.f *= 1.35;
+                }
+            }
+            conv.sort_by(|a, b| b.f.total_cmp(&a.f).then(b.s.total_cmp(&a.s)).then(b.mid.cmp(&a.mid)));
         }
         conv = self.dedup_twins(conv, n + 20)?;
 
@@ -1635,6 +1769,43 @@ mod tests {
             .recall_budgeted(split_args("neon street // budget test // lorem ipsum"), Some(8_400))
             .unwrap();
         assert!(budgeted.len() <= 8_500, "budgeted output was {} bytes", budgeted.len());
+
+        drop(ro);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn origin_declutter_and_soft_profile_boost_work() {
+        let dir = std::env::temp_dir().join(format!("acta-origin-boost-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("testmem.db");
+
+        let mut w = Writer::open_path(&db).unwrap();
+        let add = |w: &mut Writer, uid: &str, sess: &str, kind: &'static str, date: &str, text: &str| {
+            w.add("box", &Message { uid: uid.into(), harness: "agy", session: sess.into(), kind, date: date.into(), text: text.into() }).unwrap();
+        };
+        // Cron turn mentioning "quasar"
+        add(&mut w, "c1", "s_cron", "user", "2026-12-28T04:00:00", "[Scheduled Job: nightly] check quasar status");
+        add(&mut w, "c2", "s_cron", "talk", "2026-12-28T04:00:05", "quasar status is green on nightly cron");
+        // Swarm worker session mentioning "quasar"
+        add(&mut w, "w1", "s_work", "user", "2026-12-28T05:00:00", "# Mission: quasar_fix\nYou are working in an isolated git worktree on branch `swarm/quasar`.");
+        add(&mut w, "w2", "s_work", "talk", "2026-12-28T05:01:00", "quasar worker finished refactor");
+        // Human turns in two different profiles mentioning "quasar"
+        add(&mut w, "h1", "s_other", "talk", "2026-12-28T06:00:00", "quasar decision in other profile");
+        add(&mut w, "h2", "s_mine", "talk", "2026-12-28T06:00:01", "quasar decision in my active profile");
+        w.commit().unwrap();
+        drop(w);
+
+        let ro = Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let mem = Memory::new(&ro, false);
+        let boost: HashSet<String> = ["s_mine".to_owned()].into_iter().collect();
+        let (out, _) = mem.recall_with_opts(split_args("quasar"), Some(8_400), Some(&boost)).unwrap();
+        let pos_mine = out.find("quasar decision in my active profile").unwrap();
+        let pos_other = out.find("quasar decision in other profile").unwrap();
+        let pos_cron = out.find("quasar status is green on nightly cron").unwrap();
+        assert!(pos_mine < pos_other, "active profile should rank first:\n{out}");
+        assert!(pos_other < pos_cron, "human turn should outrank cron turn:\n{out}");
 
         drop(ro);
         let _ = std::fs::remove_dir_all(&dir);

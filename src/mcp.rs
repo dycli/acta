@@ -5,7 +5,7 @@
 //! Keeps persistent read-only WAL connections per memory so SQLite's page
 //! cache and prepared statements stay hot across back-to-back tool calls.
 
-use crate::search::{Memory, split_args};
+use crate::search::{Memory, profile_sessions, split_args};
 use crate::store;
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -47,6 +47,8 @@ fn tools() -> Value {
              "kind": {"type": "string", "description": "Optional comma-separated kinds (e.g. 'user', 'talk', 'tool,result')"},
              "order": {"type": "string", "enum": ["best", "new", "old"], "description": "Sort order for results (default 'best')"},
              "n": {"type": "integer", "description": "Number of best matches (default 5)"},
+             "all": {"type": "boolean", "description": "Include scheduled cron and swarm-worker turns at full weight (default false: human conversations rank first)"},
+             "profile": {"type": "string", "description": "Optional d2 profile name to softly boost (defaults to D2_SESSION / ACTA_PROFILE)"},
              "memory": {"type": "string", "description": "Optional memory to peek read-only (e.g. 'researcher') without switching this session's filing memory"}
          }), &["query"])},
         {"name": "recent", "description": "Fast map of the newest sessions (timestamps, harness, first & last message). Best first move to get caught up or locate a recent thread.",
@@ -189,6 +191,9 @@ fn recall_args(raw_q: &str, a: &Value) -> Vec<String> {
                 _ => {}
             }
         }
+        if a["all"].as_bool() == Some(true) && !clause.iter().any(|t| t == "--all") {
+            clause.push("--all".into());
+        }
         out.extend(clause);
     }
     out
@@ -237,9 +242,17 @@ pub fn call_with(pool: &mut Pool, memory: &mut String, name: &str, a: &Value) ->
     if name == "recall" {
         let raw_q = a["query"].as_str().unwrap_or("");
         let qargs = recall_args(raw_q, a);
+        let active_profile = a["profile"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| std::env::var("ACTA_PROFILE").ok().filter(|s| !s.trim().is_empty()))
+            .or_else(|| std::env::var("D2_SESSION").ok().filter(|s| !s.trim().is_empty()));
+        let boost = active_profile.as_deref().map(profile_sessions).filter(|s| !s.is_empty());
         let (mut out, strong) = match pool.get(target)? {
             Some(c) => Memory::new(c, spell)
-                .recall_budgeted(qargs.clone(), Some(MCP_RECALL_BUDGET))
+                .recall_with_opts(qargs.clone(), Some(MCP_RECALL_BUDGET), boost.as_ref())
                 .map_err(|e| format!("recall could not do that ({e})"))?,
             None => (missing_memory_msg(target) + "\n", 0),
         };
